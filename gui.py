@@ -3,529 +3,619 @@
 # License: GNU AGPL, version 3 or later;
 # http://www.gnu.org/copyleft/agpl.html
 """
-Anki add-on to download card's fields with audio from Cambridge Dictionary
+Dialogs and background flows of the Cambridge Dictionary add-on.
 
+Network work runs in QueryOps (Anki's background tasks with a progress
+window); notes are added with a CollectionOp, so they can be undone and the
+main window refreshes by itself.
 """
 
 import os
-import queue
-import traceback
+import re
+from concurrent.futures import ThreadPoolExecutor
+from html import escape
+from urllib.parse import quote
 
 from aqt import mw
-from aqt.qt import (QCheckBox, QDialog, QDialogButtonBox, QFont, QGridLayout, QGroupBox, QHBoxLayout, QIcon,
-                    QLabel, QLineEdit, QListWidget, QObject, QProgressBar, QPushButton,
-                    QScrollArea, Qt, QThread, QUrl, QVBoxLayout, QWebEnginePage, QWebEngineProfile,
-                    QWebEngineView, QWidget, pyqtSignal)
+from aqt.operations import QueryOp
+from aqt.qt import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+                    QGroupBox, QHBoxLayout, QIcon, QLabel, QLineEdit, QListWidget, QPixmap, QPushButton,
+                    QScrollArea, QSizePolicy, Qt, QToolButton, QUrl, QVBoxLayout, QWebEnginePage,
+                    QWebEngineProfile, QWebEngineView, QWidget, pyqtSignal)
+from aqt.sound import av_player
+from aqt.utils import disable_help_button, openLink, restoreGeom, saveGeom, showInfo, showWarning, tooltip
+
 # aqt.qt doesn't re-export QNetworkCookie
 from PyQt6.QtNetwork import QNetworkCookie
-from aqt.utils import showInfo, showText, showWarning, tooltip
 
 from .Cambridge import CambridgeError, CDDownloader
-from ._names import AUTH_URL
-from .utils import add_word, find_note_with_url_pictures, get_addon_dir, get_config, prepare_model, update_config
+from ._names import AUTH_URL, BASE_URL
+from .utils import (add_notes, download_url_pictures, existing_definitions, get_addon_dir, get_config, plural,
+                    update_config)
 
-icons_dir = os.path.join(get_addon_dir(), 'icons')
+ADDON_TITLE = 'Cambridge Dictionary'
+MUTED = 'color: #888;'
 
 
-# These are classes for GUI dialogues
-class LinkDialogue(QDialog):
-    """
-    A Dialog to let the user edit the texts or change the language.
-    """
+def addon_icon():
+    return QIcon(os.path.join(get_addon_dir(), 'icons', 'cambridge_icon.png'))
+
+
+def _setup_dialog(dialog, title):
+    dialog.setWindowTitle(title)
+    dialog.setWindowIcon(addon_icon())
+    disable_help_button(dialog)
+
+
+def _show_error(parent, error):
+    showWarning(str(error), parent=parent, title=ADDON_TITLE)
+
+
+# ======================================================================
+# Look up a word
+# ======================================================================
+
+class LookupDialog(QDialog):
+    """Ask for a word, phrase or Cambridge Dictionary link."""
 
     def __init__(self, parent=None):
-        self.edit_word_head = None
-        self.user_url = ''
-        self.downloader = CDDownloader(get_config()['cookie'])
-        QDialog.__init__(self, parent or mw)
-        self.initUI()
+        super().__init__(parent or mw)
+        _setup_dialog(self, 'Add from Cambridge Dictionary')
+        self.setMinimumWidth(520)
 
-    def initUI(self):
-        """Build the dialog box."""
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel('Word, phrase or Cambridge Dictionary link:'))
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText('e.g. elephant, give up, or ' + BASE_URL + 'dictionary/english/…')
+        self.edit.setClearButtonEnabled(True)
+        layout.addWidget(self.edit)
 
-        self.setWindowTitle(('Anki – Download definitions'))
-        self.setWindowIcon(QIcon(os.path.join(icons_dir, 'cambridge_icon.png')))
-        layout = QVBoxLayout()
-        self.setLayout(layout)
-        self.edit_word_head = QLabel()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setText('Look up')
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
-        self.edit_word_head.setText(('''<h4>Enter link for parsing</h4>'''))
-        bold_font = QFont()
-        bold_font.setBold(True)
-        self.edit_word_head.setFont(bold_font)
-        layout.addWidget(self.edit_word_head)
+        self.edit.textChanged.connect(lambda text: self.ok_button.setEnabled(bool(text.strip())))
+        clipboard = QApplication.clipboard().text().strip()
+        if clipboard.startswith(BASE_URL) and '\n' not in clipboard:
+            self.edit.setText(clipboard)
+            self.edit.selectAll()
+        self.ok_button.setEnabled(bool(self.query()))
+        self.edit.setFocus()
 
-        self.link_editor = QLineEdit()
-        self.link_editor.setPlaceholderText('https://dictionary.cambridge.org/dictionary/english/...')
-        layout.addWidget(self.link_editor)
+    def query(self):
+        return self.edit.text().strip()
 
-        dialog_buttons = QDialogButtonBox(self)
-        dialog_buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        dialog_buttons.addButton(QDialogButtonBox.StandardButton.Ok)
-        dialog_buttons.accepted.connect(self.get_word_definitions_from_link)
-        dialog_buttons.rejected.connect(self.reject)
-        layout.addWidget(dialog_buttons)
-        self.link_editor.setFocus()
 
-    def get_word_definitions_from_link(self):
-        self.user_url = self.link_editor.text().strip()
-        if not self.user_url:
-            showWarning('Please provide a link to your word or phrase.', parent=self, title='Link is not provided')
-            return
-        if '://' not in self.user_url:
-            # Allow typing just a word
-            self.downloader.word = self.user_url
+def look_up_word(parent=None):
+    parent = parent or mw
+    dialog = LookupDialog(parent)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return
+    query = dialog.query()
+    if '://' in query and not query.startswith(BASE_URL):
+        showWarning('Only links to {} are supported.'.format(BASE_URL), parent=parent, title=ADDON_TITLE)
+        return
+    cookie = get_config()['cookie']
+
+    def op(_col):
+        downloader = CDDownloader(cookie)
+        if '://' in query:
+            downloader.user_url = query
         else:
-            self.downloader.user_url = self.user_url
-        try:
-            self.downloader.get_word_defs()
-        except CambridgeError as e:
-            showWarning(str(e), parent=self, title='Cambridge Dictionary')
+            downloader.word = query
+        downloader.get_word_defs()
+        return downloader
+
+    def success(downloader):
+        if not downloader.word_data:
+            showWarning('No definitions found for “{}”.'.format(query), parent=parent, title=ADDON_TITLE)
             return
-        if not self.downloader.word_data:
-            showWarning('No definitions found for this link.', parent=self, title='Cambridge Dictionary')
+        DefinitionPicker(downloader, parent).exec()
+
+    QueryOp(parent=parent, op=op, success=success) \
+        .failure(lambda e: _show_error(parent, e)) \
+        .without_collection() \
+        .with_progress('Looking up “{}”…'.format(query)) \
+        .run_in_background()
+
+
+# ======================================================================
+# Choose definitions
+# ======================================================================
+
+class ClickableLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and not self.hasSelectedText():
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+def _guide_word(general):
+    """'draw verb (PULL/PULL IN)' -> 'PULL/PULL IN'."""
+    match = re.search(r'\(([^()]*)\)\s*$', general or '')
+    return match.group(1) if match else ''
+
+
+class DefinitionPicker(QDialog):
+    """Let the user choose which definitions become notes."""
+
+    GEOMETRY_KEY = 'cambridge_definition_picker'
+
+    def __init__(self, downloader, parent=None):
+        super().__init__(parent or mw)
+        self.entries = downloader.word_data
+        self.checks = []
+        headword = self.entries[0].word_title if self.entries else downloader.word
+        _setup_dialog(self, '{} – {}'.format(headword, ADDON_TITLE))
+        existing = existing_definitions(mw.col)
+
+        layout = QVBoxLayout(self)
+
+        # Header: headword, link to the website, selection shortcuts
+        header = QHBoxLayout()
+        title = QLabel('<span style="font-size: 18pt; font-weight: bold;">{}</span>'.format(escape(headword)))
+        header.addWidget(title)
+        header.addStretch()
+        page_url = downloader.user_url or (downloader.url + quote(downloader.word.replace("'", '-')))
+        open_link = QLabel('<a href="{}">Open in browser</a>'.format(escape(page_url, quote=True)))
+        open_link.linkActivated.connect(openLink)
+        header.addWidget(open_link)
+        layout.addLayout(header)
+
+        select_row = QHBoxLayout()
+        for text, state in (('Select all', True), ('Select none', False)):
+            button = QPushButton(text)
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda _checked=False, s=state: self._select_all(s))
+            select_row.addWidget(button)
+        select_row.addStretch()
+        layout.addLayout(select_row)
+
+        # Definitions, grouped by dictionary and entry
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        group_layout = None
+        current_dictionary = current_head = None
+        for entry in self.entries:
+            if group_layout is None or entry.word_dictionary != current_dictionary:
+                # '&' would be read as a keyboard-shortcut marker
+                group = QGroupBox((entry.word_dictionary or ADDON_TITLE).replace('&', '&&'))
+                group_layout = QVBoxLayout(group)
+                content_layout.addWidget(group)
+                current_dictionary, current_head = entry.word_dictionary, None
+            head = (entry.word_title, entry.word_part_of_speech, entry.word_pro_uk, entry.word_pro_us)
+            if head != current_head:
+                if current_head is not None:
+                    group_layout.addWidget(self._separator())
+                group_layout.addLayout(self._entry_header(entry))
+                current_head = head
+            duplicate = (entry.word_title, entry.word_specific) in existing
+            group_layout.addWidget(self._definition_row(entry, duplicate))
+        content_layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+
+        hint = QLabel('Definitions marked “already added” are in your collection and unchecked.')
+        hint.setStyleSheet(MUTED)
+        hint.setVisible(any(cb.property('duplicate') for cb, _ in self.checks))
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.add_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        # A single new definition is pre-selected
+        if len(self.checks) == 1 and not self.checks[0][0].property('duplicate'):
+            self.checks[0][0].setChecked(True)
+        self._update_count()
+
+        self.resize(760, 640)
+        restoreGeom(self, self.GEOMETRY_KEY)
+
+    def _separator(self):
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        return line
+
+    def _entry_header(self, entry):
+        row = QHBoxLayout()
+        pron = ' &nbsp; '.join(escape(p) for p in (entry.word_pro_uk, entry.word_pro_us) if p)
+        label = QLabel('<b>{}</b> <i>{}</i> &nbsp; <span style="{}">{}</span>'.format(
+            escape(entry.word_title), escape(entry.word_part_of_speech), MUTED, pron))
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        row.addWidget(label)
+        for region, media in (('UK', entry.word_uk_media), ('US', entry.word_us_media)):
+            if media:
+                button = QToolButton()
+                button.setText('▶ ' + region)
+                button.setToolTip('Play {} pronunciation'.format(region))
+                button.clicked.connect(lambda _checked=False, m=media: av_player.play_file(m))
+                row.addWidget(button)
+        row.addStretch()
+        return row
+
+    def _definition_row(self, entry, duplicate):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(12, 2, 0, 2)
+
+        checkbox = QCheckBox()
+        checkbox.setProperty('duplicate', duplicate)
+        checkbox.toggled.connect(self._update_count)
+        layout.addWidget(checkbox, 0, Qt.AlignmentFlag.AlignTop)
+
+        meta = ' '.join(escape(m) for m in (_guide_word(entry.word_general), entry.word_specific_gram,
+                                            entry.usage) if m)
+        html = ''
+        if meta:
+            html += '<span style="{}">{}</span> '.format(MUTED, meta)
+        html += escape(entry.word_specific)
+        if duplicate:
+            html += ' <span style="color: #c77d00;">· already added</span>'
+        if entry.word_examples:
+            html += '<br><i style="{}">{}</i>'.format(MUTED, escape(entry.word_examples[0]))
+            if len(entry.word_examples) > 1:
+                html += ' <span style="{}">(+{} more)</span>'.format(MUTED, len(entry.word_examples) - 1)
+        label = ClickableLabel(html)
+        label.setWordWrap(True)
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        label.clicked.connect(checkbox.toggle)
+        layout.addWidget(label, 1)
+
+        if entry.word_image:
+            pixmap = QPixmap(entry.word_image)
+            if not pixmap.isNull():
+                picture = ClickableLabel()
+                picture.setPixmap(pixmap.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation))
+                picture.setToolTip('This definition has a picture')
+                picture.clicked.connect(checkbox.toggle)
+                layout.addWidget(picture, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.checks.append((checkbox, entry))
+        return row
+
+    def _select_all(self, state):
+        for checkbox, _entry in self.checks:
+            checkbox.setChecked(state and not checkbox.property('duplicate'))
+
+    def selected(self):
+        return [entry for checkbox, entry in self.checks if checkbox.isChecked()]
+
+    def _update_count(self):
+        count = len(self.selected())
+        self.add_button.setText('Add {}'.format(plural(count, 'note')) if count else 'Add')
+        self.add_button.setEnabled(count > 0)
+
+    def accept(self):
+        add_notes(mw, self.selected())
+        super().accept()
+
+    def done(self, result):
+        saveGeom(self, self.GEOMETRY_KEY)
+        super().done(result)
+
+
+# ======================================================================
+# Import words from Cambridge wordlists
+# ======================================================================
+
+def import_wordlists(parent=None):
+    parent = parent or mw
+    config = get_config()
+    if not config['cookie'] or not config['wordlist_ids']:
+        showInfo('To import your wordlists, sign in and add your wordlist IDs in the add-on settings first.',
+                 parent=parent, title=ADDON_TITLE)
+        open_settings(parent)
+        return
+    cookie = config['cookie']
+
+    def report(done, total):
+        mw.taskman.run_on_main(lambda: mw.progress.update(
+            label='Downloading words: {} of {}'.format(done, total), value=done, max=total))
+
+    def fetch(_col):
+        downloader = CDDownloader(cookie)
+        for wordlist_id in config['wordlist_ids']:
+            downloader.fetch_wordlist_entries(wordlist_id)
+        wordlist = list(downloader.wordlist)
+
+        def fetch_one(wl_entry):
+            word_downloader = CDDownloader(cookie)
+            word_downloader.user_url = wl_entry.word_url
+            word_downloader.get_word_defs()
+            return wl_entry, word_downloader.find_word_by_wl_entry(wl_entry)
+
+        found, unmatched = [], []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for done, (wl_entry, word) in enumerate(pool.map(fetch_one, wordlist), start=1):
+                (found if word else unmatched).append((wl_entry, word))
+                report(done, len(wordlist))
+        return found, unmatched
+
+    def fetched(result):
+        found, unmatched = result
+        if not found:
+            message = 'No new words in your wordlists.'
+            if unmatched:
+                message = ('{} in your wordlists could not be matched to a dictionary definition '
+                           'and {} left in the wordlist.').format(plural(len(unmatched), 'word'),
+                                                                  'was' if len(unmatched) == 1 else 'were')
+            showInfo(message, parent=parent, title=ADDON_TITLE)
             return
-        self.accept()
+        # Remove words from the wordlists only after their notes were added
+        add_notes(parent, [word for _wl, word in found],
+                  on_done=lambda count, deck: remove_from_wordlists(parent, found, unmatched, deck))
+
+    QueryOp(parent=parent, op=fetch, success=fetched) \
+        .failure(lambda e: _show_error(parent, _explain_wordlist_error(e))) \
+        .without_collection() \
+        .with_progress('Reading your Cambridge wordlists…') \
+        .run_in_background()
 
 
-class WordDefDialogue(QDialog):
-    """
-    A Dialog to let the user choosing defs to be added.
-    """
+def remove_from_wordlists(parent, found, unmatched, deck):
+    cookie = get_config()['cookie']
 
-    def __init__(self, word_data, word):
-        self.word_data = word_data
-        self.word = word
-        self.selected_defs = []  # list of selected words (word_entry)
-        self.l2_def = None
-        self.model = prepare_model(mw.col)
-        QDialog.__init__(self, mw)
-        self.initUI()
+    def op(_col):
+        downloader = CDDownloader(cookie)
+        for wl_entry, _word in found:
+            downloader.delete_word_from_wordlist(wl_entry)
 
-    def initUI(self):
-        """Build the dialog box."""
+    def success(_result):
+        message = 'Imported {} into “{}” and removed them from your wordlists.'.format(
+            plural(len(found), 'word'), deck)
+        if unmatched:
+            message += '\n\n{} could not be matched to a definition and stayed in your wordlists.'.format(
+                plural(len(unmatched), 'word'))
+        showInfo(message, parent=parent, title=ADDON_TITLE)
 
-        self.setWindowTitle(self.word)
-        self.setWindowIcon(QIcon(os.path.join(icons_dir, 'cambridge_icon.png')))
-
-        dialog_layout = QVBoxLayout(self)
-        scrollArea = QScrollArea()
-        scrollArea.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        dialog_layout.addWidget(scrollArea)
-
-        scroll_area_content = QWidget()
-        scrollArea.setWidget(scroll_area_content)
-
-        layout = QVBoxLayout(scroll_area_content)
-
-        word_specific = ''
-        word_part_of_speech = ''
-        word_dictionary = ''
-        # Looping through data structure
-        for word_el in self.word_data:
-            if word_dictionary != word_el.word_dictionary:
-                row = 0
-                gl = QGridLayout()
-                gr = QGroupBox()
-                gr.setTitle(word_el.word_dictionary)
-                gr.setLayout(gl)
-                word_dictionary = word_el.word_dictionary
-
-            if word_dictionary == word_el.word_dictionary and word_part_of_speech != word_el.word_part_of_speech:
-                row += 1
-                word_title = QLabel('<h3>' + word_el.word_title + '</h3>')
-                gl.addWidget(word_title, row, 0)
-                word_gram = QLabel('<h4>' + word_el.word_part_of_speech + '</h4>')
-                gl.addWidget(word_gram, row, 1)
-                word_part_of_speech = word_el.word_part_of_speech
-
-            row += 1
-            word_specific = word_el.word_specific
-            l2_def_check = QCheckBox(word_specific)
-            l2_def_check.l2_def = word_specific
-            l2_def_check.word = word_el
-            l2_def_check.word_specific = word_specific
-            l2_def_check.stateChanged.connect(self.toggle_def)
-            gl.addWidget(l2_def_check, row, 0, 1, -1)
-            self.l2_def = word_specific
-            layout.addWidget(gr)
-
-        dialog_buttons = QDialogButtonBox(self)
-        dialog_buttons.addButton(QDialogButtonBox.StandardButton.SaveAll)
-        dialog_buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
-        dialog_buttons.addButton(QDialogButtonBox.StandardButton.Ok)
-        dialog_buttons.button(QDialogButtonBox.StandardButton.Ok).clicked.connect(self.create_selected_notes)
-        dialog_buttons.button(QDialogButtonBox.StandardButton.Cancel).clicked.connect(self.reject)
-        dialog_buttons.button(QDialogButtonBox.StandardButton.SaveAll).clicked.connect(self.save_all)
-        dialog_layout.addWidget(dialog_buttons)
-
-        scroll_area_content.adjustSize()  # required to get correct content area size
-        scrollArea.verticalScrollBar().adjustSize()  # required to get the correct scrollbar size
-        scrollArea.setMinimumWidth(scroll_area_content.size().width() + scrollArea.verticalScrollBar().width())
-
-    def toggle_def(self, state):
-        sender = self.sender()
-        word_specific = sender.word_specific
-        if self.sender():
-            if word_specific in self.selected_defs:
-                self.selected_defs.remove(word_specific)
-            else:
-                self.selected_defs.append(word_specific)
-
-    def create_selected_notes(self):
-        added = 0
-        for wd_entry in self.word_data:
-            if wd_entry.word_specific in self.selected_defs:
-                add_word(wd_entry, self.model)
-                added += 1
-        tooltip('Added {} note(s)'.format(added), parent=mw)
-        self.accept()
-
-    def save_all(self):
-        for wd_entry in self.word_data:
-            add_word(wd_entry, self.model)
-        tooltip('Added {} note(s)'.format(len(self.word_data)), parent=mw)
-        self.accept()
+    QueryOp(parent=parent, op=op, success=success) \
+        .failure(lambda e: _show_error(parent, 'The words were imported, but removing them from your wordlists '
+                                               'failed:\n\n' + _explain_wordlist_error(e))) \
+        .without_collection() \
+        .with_progress('Removing imported words from your wordlists…') \
+        .run_in_background()
 
 
-class AddonConfigWindow(QDialog):
-    """
-    A Dialog to let the user to choose defs to be added.
-    """
+def _explain_wordlist_error(error):
+    err = str(error)
+    if not isinstance(error, CambridgeError):
+        return err
+    if "HTTP Error 401" in err or "HTTP Error 403" in err or "Not signed in" in err:
+        return ("Cambridge Dictionary didn't accept your sign-in. Sign in again in the add-on settings. "
+                "(Words can't be removed from community wordlists.)\n\n" + err)
+    if "HTTP Error 404" in err:
+        return "Wordlist not found. Check the wordlist IDs in the add-on settings.\n\n" + err
+    if "HTTP Error 5" in err:
+        return ("Cambridge Dictionary refused the request. Try again in a few minutes; if it keeps happening, "
+                "your sign-in may have expired, so sign in again in the add-on settings.\n\n" + err)
+    return "Couldn't connect to Cambridge Dictionary. Check your internet connection.\n\n" + err
 
-    def __init__(self):
+
+# ======================================================================
+# Settings
+# ======================================================================
+
+def _wordlist_id(text):
+    """Accept a bare ID or a wordlist link like .../plus/wordlist/21215803_my-list."""
+    text = text.strip()
+    match = re.search(r'wordlist/(\d+)', text)
+    if match:
+        return match.group(1)
+    return text if text.isdigit() else ''
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent or mw)
+        _setup_dialog(self, 'Cambridge Dictionary Settings')
+        self.setMinimumWidth(520)
         self.config = get_config()
-        QDialog.__init__(self, mw)
-        self.initUI()
+        layout = QVBoxLayout(self)
 
-    def initUI(self):
-        self.setWindowTitle('Cambridge Addon Settings')
-        self.setWindowIcon(QIcon(os.path.join(icons_dir, 'cambridge_icon.png')))
-        layout = QVBoxLayout()
-        self.setLayout(layout)
+        # --- Account
+        account = QGroupBox('Cambridge account')
+        account_layout = QVBoxLayout(account)
+        status_row = QHBoxLayout()
+        self.status_label = QLabel()
+        status_row.addWidget(self.status_label, 1)
+        self.sign_in_button = QPushButton('Sign in…')
+        self.sign_in_button.setAutoDefault(False)
+        self.sign_in_button.clicked.connect(self._sign_in)
+        status_row.addWidget(self.sign_in_button)
+        self.sign_out_button = QPushButton('Sign out')
+        self.sign_out_button.setAutoDefault(False)
+        self.sign_out_button.clicked.connect(lambda: self._set_cookie(''))
+        status_row.addWidget(self.sign_out_button)
+        account_layout.addLayout(status_row)
+        note = QLabel('Only needed for importing your wordlists.')
+        note.setStyleSheet(MUTED)
+        account_layout.addWidget(note)
 
-        auth_layout = QHBoxLayout()
-        auth_label = QLabel()
-        auth_label.setText('Authorization status:')
-        auth_layout.addWidget(auth_label)
-        self.auth_label_status = QLabel()
-        self.auth_label_status.setText('<b>Signed in</b>' if self.config['cookie'] else 'Not signed in')
-        auth_layout.addWidget(self.auth_label_status)
-        auth_btn = QPushButton()
-        auth_btn.setText('Sign in')
-        auth_btn.clicked.connect(self.btn_auth_clicked)
-        auth_layout.addWidget(auth_btn)
-        layout.addLayout(auth_layout)
+        cookie_row = QHBoxLayout()
+        self.show_cookie = QToolButton()
+        self.show_cookie.setText('Advanced ▸')
+        self.show_cookie.setAutoRaise(True)
+        self.show_cookie.setCheckable(True)
+        cookie_row.addWidget(self.show_cookie)
+        cookie_row.addStretch()
+        account_layout.addLayout(cookie_row)
+        self.cookie_edit = QLineEdit(self.config['cookie'])
+        self.cookie_edit.setPlaceholderText('Cookie header copied from your browser')
+        self.cookie_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.cookie_edit.setClearButtonEnabled(True)
+        self.cookie_edit.setVisible(False)
+        self.cookie_edit.textChanged.connect(self._update_status)
+        account_layout.addWidget(self.cookie_edit)
+        self.show_cookie.toggled.connect(self._toggle_cookie)
+        layout.addWidget(account)
 
-        # Cookie - for semi authorization
-        h_layout = QHBoxLayout()
-        h_label = QLabel()
-        h_label.setText('Cookie:')
-        h_layout.addWidget(h_label)
-        h_layout.addStretch()
-        self.editor_cookie = QLineEdit()
-        self.editor_cookie.setClearButtonEnabled(True)
-        self.editor_cookie.setText(self.config['cookie'] if self.config['cookie'] else '')
-        h_layout.addWidget(self.editor_cookie, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(h_layout, Qt.AlignmentFlag.AlignTop)
+        # --- New notes
+        notes = QGroupBox('New notes')
+        form = QFormLayout(notes)
+        self.deck_combo = QComboBox()
+        self.deck_combo.setEditable(True)
+        deck_names = sorted(d.name for d in mw.col.decks.all_names_and_ids(skip_empty_default=True, include_filtered=False))
+        if self.config['deck'] not in deck_names:
+            deck_names.insert(0, self.config['deck'])
+        self.deck_combo.addItems(deck_names)
+        self.deck_combo.setCurrentText(self.config['deck'])
+        self.deck_combo.setToolTip('Type a new name to create a deck.')
+        form.addRow('Deck:', self.deck_combo)
+        pron_row = QHBoxLayout()
+        self.cb_uk = QCheckBox('UK')
+        self.cb_uk.setChecked(self.config['pronunciation_uk'])
+        self.cb_us = QCheckBox('US')
+        self.cb_us.setChecked(self.config['pronunciation_us'])
+        pron_row.addWidget(self.cb_uk)
+        pron_row.addWidget(self.cb_us)
+        pron_row.addStretch()
+        form.addRow('Pronunciation:', pron_row)
+        layout.addWidget(notes)
 
-        # Pronunciation UK
-        h_layout = QHBoxLayout()
-        h_label = QLabel()
-        h_label.setText('Pronunciation UK:')
-        h_layout.addWidget(h_label)
-        h_layout.addStretch()
-        self.cb_pronunciation_uk = QCheckBox()
-        self.cb_pronunciation_uk.setChecked(
-            self.config['pronunciation_uk'])
-        h_layout.addWidget(self.cb_pronunciation_uk, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(h_layout, Qt.AlignmentFlag.AlignTop)
-
-        # Pronunciation US
-        h_layout = QHBoxLayout()
-        h_label = QLabel()
-        h_label.setText('Pronunciation US:')
-        h_layout.addWidget(h_label)
-        h_layout.addStretch()
-        self.cb_pronunciation_us = QCheckBox()
-        self.cb_pronunciation_us.setChecked(
-            self.config['pronunciation_us'])
-        h_layout.addWidget(self.cb_pronunciation_us, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(h_layout, Qt.AlignmentFlag.AlignTop)
-
-        # word list IDs
-        h_layout = QVBoxLayout()
-        h_label = QLabel()
-        # h_label.setText('Cookie:')
-        # h_layout.addWidget(h_label)
-        # h_layout.addStretch()
+        # --- Wordlists
+        wordlists = QGroupBox('Wordlists to import')
+        wl_layout = QVBoxLayout(wordlists)
         self.wordlist_list = QListWidget()
+        self.wordlist_list.setMaximumHeight(110)
         for wordlist_id in self.config['wordlist_ids']:
             self.wordlist_list.addItem(str(wordlist_id))
-        self.wordlist_list.itemDoubleClicked.connect(self.wl_edit_row)
-        h_layout.addWidget(self.wordlist_list)
-        h_label = QLabel()
-        h_label.setText('ID to add:')
-        h_layout.addWidget(h_label)
-        self.ledit_wl = QLineEdit()
-        h_layout.addWidget(self.ledit_wl)
-        btn_Add_WL = QPushButton()
-        btn_Add_WL.setText('Add ID')
-        btn_Add_WL.clicked.connect(self.wl_add)
-        h_layout.addWidget(btn_Add_WL)
-        layout.addLayout(h_layout, Qt.AlignmentFlag.AlignTop)
+        wl_layout.addWidget(self.wordlist_list)
+        add_row = QHBoxLayout()
+        self.wordlist_edit = QLineEdit()
+        self.wordlist_edit.setPlaceholderText('Wordlist link or ID')
+        self.wordlist_edit.setClearButtonEnabled(True)
+        self.wordlist_edit.returnPressed.connect(self._add_wordlist)
+        add_row.addWidget(self.wordlist_edit, 1)
+        add_button = QPushButton('Add')
+        add_button.setAutoDefault(False)
+        add_button.clicked.connect(self._add_wordlist)
+        add_row.addWidget(add_button)
+        self.remove_button = QPushButton('Remove')
+        self.remove_button.setAutoDefault(False)
+        self.remove_button.clicked.connect(self._remove_wordlist)
+        add_row.addWidget(self.remove_button)
+        wl_layout.addLayout(add_row)
+        wl_hint = QLabel('Open a wordlist on <a href="{0}">{0}</a> and paste its link here. '
+                         'Imported words are removed from the wordlist.'.format(BASE_URL + 'plus/wordlist'))
+        wl_hint.setStyleSheet(MUTED)
+        wl_hint.setWordWrap(True)
+        wl_hint.linkActivated.connect(openLink)
+        wl_layout.addWidget(wl_hint)
+        self.wordlist_list.currentRowChanged.connect(lambda row: self.remove_button.setEnabled(row >= 0))
+        self.remove_button.setEnabled(False)
+        layout.addWidget(wordlists)
 
-        # Find and fetch all pictures instead of links
-        find_btn = QPushButton()
-        find_btn.setText('Replace all URL with pictures in deck')
-        find_btn.clicked.connect(self.find_and_fetch_pictures)
-        layout.addWidget(find_btn)
+        # --- Maintenance
+        tools_row = QHBoxLayout()
+        pictures_button = QPushButton('Download pictures for older notes')
+        pictures_button.setAutoDefault(False)
+        pictures_button.setToolTip('Replaces picture links in notes made by old versions of the add-on '
+                                   'with the pictures themselves.')
+        pictures_button.clicked.connect(lambda: download_url_pictures(self, CDDownloader(self.cookie_edit.text())))
+        tools_row.addWidget(pictures_button)
+        tools_row.addStretch()
+        layout.addLayout(tools_row)
 
-        # Stretcher
-        layout.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
-        # Progress bar
-        h_layout = QHBoxLayout()
-        self.progress = QProgressBar(self)
-        self.progress.setVisible(False)
-        h_layout.addWidget(self.progress)
-        layout.addLayout(h_layout)
+        self._update_status()
 
-        # Bottom buttons - Ok, Cancel
-        btn_bottom_layout = QHBoxLayout()
-        btn_bottom_layout.addStretch()
-        btn_Ok = QPushButton()
-        btn_Ok.setText('Ok')
-        btn_bottom_layout.addWidget(btn_Ok, Qt.AlignmentFlag.AlignRight)
-        btn_Cancel = QPushButton()
-        btn_Cancel.setText('Cancel')
-        btn_bottom_layout.addWidget(btn_Cancel, Qt.AlignmentFlag.AlignRight)
-        layout.addLayout(btn_bottom_layout)
-        btn_Ok.clicked.connect(self.btn_Ok)
-        btn_Cancel.clicked.connect(self.close)
+    def _toggle_cookie(self, shown):
+        self.show_cookie.setText('Advanced ▾' if shown else 'Advanced ▸')
+        self.cookie_edit.setVisible(shown)
 
-    def find_and_fetch_pictures(self):
-        self.progress.setVisible(True)
-        find_note_with_url_pictures(self, CDDownloader(self.config['cookie']))
-        self.progress.setVisible(False)
-        tooltip('Pictures updated', parent=self)
+    def _update_status(self):
+        signed_in = bool(self.cookie_edit.text().strip())
+        self.status_label.setText('✔ Signed in' if signed_in else 'Not signed in')
+        self.sign_out_button.setEnabled(signed_in)
 
-    def btn_auth_clicked(self):
-        auth_window = WebPageView(AUTH_URL, self)
-        if auth_window.exec() != QDialog.DialogCode.Accepted:
+    def _set_cookie(self, cookie):
+        self.cookie_edit.setText(cookie)
+
+    def _sign_in(self):
+        window = SignInDialog(AUTH_URL, self)
+        if window.exec() != QDialog.DialogCode.Accepted:
             return
-        cookie = auth_window.get_cookie()
+        cookie = window.get_cookie()
         if not cookie:
-            showWarning('No Cambridge cookie was received. Please try signing in again.', parent=self)
+            showWarning('Sign-in did not finish. Please try again.', parent=self, title=ADDON_TITLE)
             return
-        self.config['cookie'] = cookie
-        update_config(self.config)
-        self.editor_cookie.setText(cookie)
-        self.auth_label_status.setText('<b>Signed in</b>')
-        showInfo('Signed in successfully', parent=self)
+        self._set_cookie(cookie)
+        tooltip('Signed in to Cambridge Dictionary', parent=self)
 
-    def btn_Ok(self):
-        # Fill config dict with current settings and write them to file
-        self.config['cookie'] = self.editor_cookie.text()
-        self.config['pronunciation_uk'] = self.cb_pronunciation_uk.isChecked()
-        self.config['pronunciation_us'] = self.cb_pronunciation_us.isChecked()
-        wl = []
-        for i in self.iterAllItems(self.wordlist_list):
-            wl.append(i.text())
-        self.config['wordlist_ids'] = wl
-        update_config(self.config)
-        self.close()
-
-    def btn_Cancel(self):
-        self.close()
-
-    def wl_add(self):
-        wordlist_id = self.ledit_wl.text().strip()
-        if wordlist_id:
+    def _add_wordlist(self):
+        wordlist_id = _wordlist_id(self.wordlist_edit.text())
+        if not wordlist_id:
+            showWarning('Paste a wordlist link (…/plus/wordlist/12345678_name) or its number.',
+                        parent=self, title=ADDON_TITLE)
+            return
+        existing = [self.wordlist_list.item(i).text() for i in range(self.wordlist_list.count())]
+        if wordlist_id not in existing:
             self.wordlist_list.addItem(wordlist_id)
-            self.ledit_wl.clear()
+        self.wordlist_edit.clear()
 
-    def iterAllItems(self, iterable):
-        for i in range(iterable.count()):
-            yield iterable.item(i)
+    def _remove_wordlist(self):
+        row = self.wordlist_list.currentRow()
+        if row >= 0:
+            self.wordlist_list.takeItem(row)
 
-    def wl_edit_row(self):
-        current_item = self.wordlist_list.currentItem()
-        self.ledit_wl.setText(current_item.text())
-        self.wordlist_list.takeItem(self.wordlist_list.currentRow())
-
-
-class WParseSavedWL(QObject):
-    def __init__(self):
-        super(WParseSavedWL, self).__init__()
-        self.config = get_config()
-        self.word_to_fetch = '0'
-        self.fetched = 0
-        self.need_to_stop = False
-        self.wordlist_queue = queue.Queue()
-
-    def parse(self):
-        if not self.config['wordlist_ids']:
-            showInfo('Add your wordlist IDs in the Cambridge Addon settings first.')
-            return
-        if not self.config['cookie']:
-            showInfo('Sign in to Cambridge Dictionary in the Cambridge Addon settings first.')
-            return
-
-        t = self.thread = FetchThread(0, True, self.wordlist_queue)
-        t._event.connect(self.onEvent)
-        t._add_word_event.connect(self.on_add_word)
-        self.thread.start()
-
-    def onEvent(self, evt, *args):
-        if evt == 'spawn_other_threads':
-            self.word_to_fetch = args[0]
-            if self.word_to_fetch == '0':
-                tooltip('No new words in your wordlists', parent=mw)
-                return
-            for n in range(1, 5):
-                t = FetchThread(max_words=5, fetch_wordlist=False, wordlist_queue=self.wordlist_queue)
-                t._event.connect(self.onEvent)
-                t._add_word_event.connect(self.on_add_word)
-                setattr(self, 'thread' + str(n), t)
-                thread_to_start = getattr(self, 'thread' + str(n))
-                thread_to_start.start()
-        if evt == 'batch_completed':
-            if self.wordlist_queue.empty() or self.need_to_stop:
-                return
-            for n in range(1, 5):
-                thread_to_restart = getattr(self, 'thread' + str(n), None)
-                if thread_to_restart != None and thread_to_restart.isFinished():
-                    thread_to_restart.start()
-        if evt == 'need_to_stop':
-            self.need_to_stop = True
-            tooltip('Stopping after an error', parent=mw)
-        if evt == 'error':
-            if self.need_to_stop:
-                return  # report only the first error
-            self.need_to_stop = True
-            showText(("Fetching failed:\n%s") % self._rewriteError(args[0]))
-
-        if evt == 'message':
-            tooltip(
-                (str(args[0])),
-                parent=mw,
-            )
-
-    def on_add_word(self, word_entry):
-        add_word(word_entry)
-        self.fetched += 1
-        tooltip(
-            (str(self.fetched) + ' / ' + str(self.word_to_fetch)),
-            parent=mw,
-        )
-
-    def _rewriteError(self, err):
-        if "HTTP Error 401" in err or "HTTP Error 403" in err or "Not signed in" in err:
-            return ("Authentication failed. Either your cookie expired (sign in again in the add-on settings) "
-                    "or you are trying to delete entries from a community wordlist.\n\n" + err)
-        if "HTTP Error 404" in err:
-            return "Wordlist or word not found. Check the wordlist IDs in the add-on settings.\n\n" + err
-        if "HTTP Error 5" in err:
-            return ("Cambridge Dictionary refused the request. Try again in a few minutes; if it keeps happening, "
-                    "your sign-in may have expired, so sign in again in the add-on settings.\n\n" + err)
-        if "timed out" in err or "getaddrinfo" in err or "10060" in err or "10061" in err:
-            return ("Couldn't connect to Cambridge Dictionary. Check your network connection, "
-                    "or antivirus/firewall software blocking Anki.\n\n" + err)
-        if "certificate verify failed" in err or "EOF occurred in violation of protocol" in err:
-            return ("Error establishing a secure connection. This is usually caused by antivirus, firewall "
-                    "or VPN software.\n\n" + err)
-        return err
+    def accept(self):
+        self.config['cookie'] = self.cookie_edit.text().strip()
+        self.config['deck'] = self.deck_combo.currentText().strip() or self.config['deck']
+        self.config['pronunciation_uk'] = self.cb_uk.isChecked()
+        self.config['pronunciation_us'] = self.cb_us.isChecked()
+        self.config['wordlist_ids'] = [self.wordlist_list.item(i).text()
+                                       for i in range(self.wordlist_list.count())]
+        update_config(self.config)
+        super().accept()
 
 
-class FetchThread(QThread):
-    _event = pyqtSignal(str, str)
-    _add_word_event = pyqtSignal(object)
-
-    def __init__(self, max_words=5, fetch_wordlist=False, wordlist_queue=None):
-        QThread.__init__(self)
-        self.config = get_config()
-        self.downloader = CDDownloader(self.config['cookie'])
-        self.max_words = max_words
-        self.fetch_wordlist = fetch_wordlist
-        self.wordlist_queue = wordlist_queue
-
-    def run(self):
-        if self.wordlist_queue == None:
-            return
-        try:
-            if self.fetch_wordlist:
-                self._fetch_wordlist()
-                self.fireEvent('spawn_other_threads', str(self.wordlist_queue.qsize()))
-                return
-        except:
-            err = traceback.format_exc()
-            self.fireEvent("error", err)
-            return
-
-        try:
-            self._fetch_words()
-            self.fireEvent('batch_completed')
-        except:
-            err = traceback.format_exc()
-            self.fireEvent("error", err)
-            return
-
-    def fireEvent(self, evt, args=''):
-        #
-        self._event.emit(evt, args)
-
-    def addWordEvent(self, wd_entry):
-
-        self._add_word_event.emit(wd_entry)
-
-    def _fetch_wordlist(self):
-        self.fireEvent('message', 'Starting fetching wordlists')
-        self.downloader.clean_up()
-        for wordlist_id in self.config['wordlist_ids']:
-            self.downloader.fetch_wordlist_entries(wordlist_id)
-
-        for wl_entry in self.downloader.wordlist:
-            self.wordlist_queue.put(wl_entry)
-
-    def _fetch_words(self):
-        n = 0
-        while n < self.max_words and not self.wordlist_queue.empty():
-            wl_entry = self.wordlist_queue.get()
-            self.downloader.clean_up()
-            self.downloader.user_url = wl_entry.word_url
-            self.downloader.get_word_defs()
-            if self.downloader.word_data:
-                wd_entry = self.downloader.find_word_by_wl_entry(wl_entry)
-                if wd_entry != None:
-                    self.addWordEvent(wd_entry)
-                    self.downloader.delete_word_from_wordlist(wl_entry)
-            n += 1
+def open_settings(parent=None):
+    SettingsDialog(parent).exec()
 
 
-class WebPageView(QDialog):
-    def __init__(self, user_url='', parent=None):
-        self.user_url = user_url
-        QDialog.__init__(self, parent or mw)
-        self.setWindowTitle('Sign in to Cambridge Dictionary')
-        self.resize(900, 700)
+# ======================================================================
+# Sign in
+# ======================================================================
+
+class SignInDialog(QDialog):
+    """Embedded browser for signing in; collects the Cambridge cookies."""
+
+    def __init__(self, user_url, parent=None):
+        super().__init__(parent or mw)
+        _setup_dialog(self, 'Sign in to Cambridge Dictionary')
+        self.resize(900, 720)
+        self.cookies = []
         self.webview = QWebEngineView()
         self.profile = QWebEngineProfile("storage", self.webview)
-        self.cookie_store = self.profile.cookieStore()
-        self.cookie_store.cookieAdded.connect(self.onCookieAdded)
+        self.profile.cookieStore().cookieAdded.connect(self.onCookieAdded)
         self.webpage = QWebEnginePage(self.profile, self.webview)
         self.webview.setPage(self.webpage)
         self.webview.urlChanged.connect(self.onUrlChanged)
-        self.cookies = []
-        self.initUI()
 
-    def initUI(self):
-        layout = QVBoxLayout()
-        self.setLayout(layout)
-
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.webview)
-        self.webview.load(QUrl(self.user_url))
-        self.webview.show()
+        self.webview.load(QUrl(user_url))
 
     def onCookieAdded(self, cookie):
         # Keep the latest value of each cookie
@@ -533,20 +623,14 @@ class WebPageView(QDialog):
         self.cookies.append(QNetworkCookie(cookie))
 
     def get_cookie(self):
-        cookie_builder = ""
+        parts = []
         for c in self.cookies:
-            # Get cookies that domain contains cambridge.org
-            if "cambridge.org" not in str(c.domain()):
-                continue
-
-            name = bytearray(c.name()).decode()
-            value = bytearray(c.value()).decode()
-            cookie_builder = name + "=" + value + "; " + cookie_builder
-        return cookie_builder
+            if "cambridge.org" in str(c.domain()):
+                parts.append(bytearray(c.name()).decode() + "=" + bytearray(c.value()).decode())
+        return "; ".join(parts)
 
     def onUrlChanged(self, url):
         # Done once we're back on a dictionary page outside the sign-in flow
         # (third-party sign-in providers live on other hosts).
         if url.host() == 'dictionary.cambridge.org' and not url.path().startswith('/auth/'):
             self.accept()
-

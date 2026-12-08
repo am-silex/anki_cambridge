@@ -26,8 +26,8 @@ DICTIONARY_IDS = ['cald4', 'cbed', 'cacd', 'cald4-us']
 
 DICTIONARY_NAMES = {
     'dataset_cald4': "Cambridge Advanced Learner's Dictionary & Thesaurus",
-    'dataset_cbed': 'Cambridge Business English Dictionary',
     'dataset_cacd': 'Cambridge American English Dictionary',
+    'dataset_cbed': 'Cambridge Business English Dictionary',
 }
 
 
@@ -120,7 +120,10 @@ class CDDownloader():
         if not self.word and self.user_url:
             self.word = self.user_url.rstrip('/').split('/')[-1]
 
-        self.word_data.sort(key=lambda x: x.word_dictionary_id)
+        # Learner's dictionary first, then American, then Business English (stable sort keeps page order)
+        order = list(DICTIONARY_NAMES)
+        self.word_data.sort(key=lambda x: order.index(x.word_dictionary_id)
+                            if x.word_dictionary_id in order else len(order))
 
     def _parse_entry(self, tag_entry, dictionary_id):
         base = word_entry()

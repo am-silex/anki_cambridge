@@ -1,8 +1,11 @@
 import os
 import re
 
-from aqt import mw
+from anki.collection import AddNoteRequest
 from anki.utils import strip_html
+from aqt import mw
+from aqt.operations import CollectionOp, QueryOp
+from aqt.utils import tooltip
 
 from . import styles
 from ._names import CAMBRIDGE_DECK, CAMBRIDGE_MODEL
@@ -10,7 +13,8 @@ from ._names import CAMBRIDGE_DECK, CAMBRIDGE_MODEL
 fields = ['Word', 'Examples', 'Definition', 'Audio', 'Picture', 'Pronunciation', 'Grammar', 'Meaning',
           'SynonymAntonym']
 
-DEFAULT_CONFIG = {'cookie': '', 'pronunciation_uk': True, 'pronunciation_us': True, 'wordlist_ids': []}
+DEFAULT_CONFIG = {'cookie': '', 'deck': CAMBRIDGE_DECK, 'pronunciation_uk': True, 'pronunciation_us': True,
+                  'wordlist_ids': []}
 
 
 # ----------------------------------------------------------------------
@@ -28,6 +32,7 @@ def get_addon_dir():
 def get_config():
     config = dict(DEFAULT_CONFIG)
     config.update(mw.addonManager.getConfig(get_module_name()) or {})
+    config['deck'] = (config.get('deck') or '').strip() or CAMBRIDGE_DECK
     return config
 
 
@@ -39,7 +44,7 @@ def update_config(config):
 # Media
 # ----------------------------------------------------------------------
 
-def store_media(path, base_name):
+def store_media(col, path, base_name):
     """Copy a downloaded temp file into the collection's media folder.
 
     Returns the media file name ('' on failure). Anki picks a unique name if
@@ -51,7 +56,7 @@ def store_media(path, base_name):
     try:
         with open(path, 'rb') as f:
             data = f.read()
-        return mw.col.media.write_data(name + os.path.splitext(path)[1], data)
+        return col.media.write_data(name + os.path.splitext(path)[1], data)
     except OSError:
         return ''
 
@@ -60,8 +65,7 @@ def store_media(path, base_name):
 # Notes
 # ----------------------------------------------------------------------
 
-def fill_note(word_entry, note):
-    config = get_config()
+def fill_note(col, word_entry, note, config):
     pronunciation_uk = config['pronunciation_uk']
     pronunciation_us = config['pronunciation_us']
 
@@ -81,29 +85,65 @@ def fill_note(word_entry, note):
     for wanted, media in ((pronunciation_uk, word_entry.word_uk_media),
                           (pronunciation_us, word_entry.word_us_media)):
         if wanted and media:
-            media_name = store_media(media, word_entry.word_title)
+            media_name = store_media(col, media, word_entry.word_title)
             if media_name:
                 audio_field += '[sound:' + media_name + '] '
     note['Audio'] = audio_field
 
     picture_field = ''
     if word_entry.word_image:
-        media_name = store_media(word_entry.word_image, word_entry.word_title)
+        media_name = store_media(col, word_entry.word_image, word_entry.word_title)
         if media_name:
             picture_field = '<img src="' + media_name + '">'
     note['Picture'] = picture_field
     return note
 
 
-def add_word(word_entry, model=None):
-    """Create a note for word_entry in the Cambridge deck. Must run on the main thread."""
-    collection = mw.col
+def add_notes(parent, word_entries, on_done=None):
+    """Add one note per word entry in the background (undoable as one step).
+
+    on_done(count, deck_name) is called on the main thread afterwards.
+    """
+    word_entries = list(word_entries)
+    if not word_entries:
+        return
+    config = get_config()
+
+    def op(col):
+        model = prepare_model(col)
+        deck_id = col.decks.id(config['deck'])
+        requests = [AddNoteRequest(fill_note(col, entry, col.new_note(model), config), deck_id)
+                    for entry in word_entries]
+        return col.add_notes(requests)
+
+    def success(_changes):
+        if on_done:
+            on_done(len(word_entries), config['deck'])
+        else:
+            tooltip('Added {} to “{}”'.format(plural(len(word_entries), 'note'), config['deck']), parent=mw)
+
+    CollectionOp(parent, op).success(success).run_in_background()
+
+
+def existing_definitions(col):
+    """(word, definition) pairs already stored in Cambridge notes."""
+    model = col.models.by_name(CAMBRIDGE_MODEL)
     if model is None:
-        model = prepare_model(collection)
-    note = collection.new_note(model)
-    fill_note(word_entry, note)
-    collection.add_note(note, collection.decks.id(CAMBRIDGE_DECK))
-    return note
+        return set()
+    names = col.models.field_names(model)
+    if 'Word' not in names or 'Definition' not in names:
+        return set()
+    word_idx, def_idx = names.index('Word'), names.index('Definition')
+    result = set()
+    for flds in col.db.list('select flds from notes where mid = ?', model['id']):
+        values = flds.split('\x1f')
+        if len(values) > max(word_idx, def_idx):
+            result.add((strip_html(values[word_idx]).strip(), strip_html(values[def_idx]).strip()))
+    return result
+
+
+def plural(count, word):
+    return '{} {}{}'.format(count, word, '' if count == 1 else 's')
 
 
 # ----------------------------------------------------------------------
@@ -147,15 +187,24 @@ def prepare_model(collection):
 # Maintenance
 # ----------------------------------------------------------------------
 
-def find_note_with_url_pictures(dialog, downloader):
-    """Replace picture URLs stored in old notes with downloaded images."""
-    note_ids = mw.col.find_notes('"Picture:*https*"')
-    dialog.progress.setMaximum(len(note_ids))
-    for n, note_id in enumerate(note_ids, start=1):
-        note = mw.col.get_note(note_id)
-        picture = downloader.get_tempfile_from_url(note['Picture'])
-        media_name = store_media(picture, note['Word'])
-        if media_name:
-            note['Picture'] = '<img src="' + media_name + '">'
-            mw.col.update_note(note)
-        dialog.progress.setValue(n)
+def download_url_pictures(parent, downloader):
+    """Replace picture URLs stored in old notes with downloaded images (background)."""
+
+    def op(col):
+        updated = 0
+        for note_id in col.find_notes('"Picture:*http*"'):
+            note = col.get_note(note_id)
+            url = strip_html(note['Picture']).strip()
+            match = re.search(r'https?://[^\s"\'<>]+', note['Picture'])
+            if match:
+                url = match.group(0)
+            media_name = store_media(col, downloader.get_tempfile_from_url(url), note['Word'])
+            if media_name:
+                note['Picture'] = '<img src="' + media_name + '">'
+                col.update_note(note)
+                updated += 1
+        return updated
+
+    QueryOp(parent=parent, op=op,
+            success=lambda n: tooltip('Downloaded pictures for {}'.format(plural(n, 'note')), parent=parent)) \
+        .with_progress('Downloading pictures for older notes…').run_in_background()
