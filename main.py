@@ -2,7 +2,9 @@ from aqt import mw
 from aqt.qt import QAction, QMenu
 
 from ._names import CREATE_NEW_NOTES_SHORTCUT
-from .gui import addon_icon, import_wordlists, look_up_word, open_settings
+from .gui import look_up_word, open_settings
+from .ui_common import addon_icon
+from .wordlist_import import import_wordlists
 
 
 def _action(menu, text, handler, tooltip, shortcut=None):

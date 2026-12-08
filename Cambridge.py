@@ -8,6 +8,7 @@ CambridgeError; showing them to the user is the GUI's job.
 
 import copy
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import re
 import tempfile
@@ -33,6 +34,19 @@ DICTIONARY_NAMES = {
 
 class CambridgeError(Exception):
     """A request to Cambridge Dictionary failed."""
+
+
+def clean_cookie(text):
+    """Normalise a pasted cookie: accepts 'Cookie: a=b; c=d', a full header block, extra whitespace."""
+    text = (text or '').strip()
+    for line in text.splitlines():
+        if line.lower().startswith('cookie:'):
+            text = line
+            break
+    if text.lower().startswith('cookie:'):
+        text = text[len('cookie:'):]
+    parts = [part.strip() for part in re.split(r'[;\r\n]', text)]
+    return '; '.join(part for part in parts if '=' in part)
 
 
 class wordlist_entry():
@@ -260,6 +274,31 @@ class CDDownloader():
                 wl_entry.headword = item.get('headword', '')
                 self.wordlist.append(wl_entry)
 
+    def fetch_my_wordlists(self):
+        """The signed-in user's own wordlists: [{'id', 'name', 'count'}]."""
+        wordlists, seen = [], set()
+        for page in range(1, 50):
+            url = urljoin(BASE_URL, 'plus/myWordlists/getWordlists?page={}'.format(page))
+            body = self._open(url, headers={'Accept': 'application/json'}, auth=True).read().strip()
+            if not body:
+                if page == 1:
+                    # What Cambridge answers when the cookie isn't (or no longer) valid
+                    raise CambridgeError('Cambridge Dictionary says you are not signed in.')
+                break
+            try:
+                items = json.loads(body)
+            except ValueError:
+                raise CambridgeError('Unexpected answer from Cambridge Dictionary while listing your wordlists '
+                                     '(your sign-in may have expired).')
+            new_items = [item for item in items if str(item.get('id')) not in seen]
+            if not new_items:
+                break
+            for item in new_items:
+                seen.add(str(item['id']))
+                wordlists.append({'id': str(item['id']), 'name': (item.get('name') or '').strip() or str(item['id']),
+                                  'count': item.get('count')})
+        return wordlists
+
     def delete_word_from_wordlist(self, wl_entry):
         data = json.dumps({'id': wl_entry.word_id, 'wordlistId': wl_entry.wordlist_id}).encode('ascii')
         self._open(CAMBRIDGE_API_BASE + 'deleteWordlistEntry', data=data,
@@ -301,3 +340,80 @@ class CDDownloader():
             return ''
         in_str = re.sub(r'\s+', ' ', in_str).strip()
         return re.sub(r':$', '', in_str).strip()
+
+
+class WordlistDownload():
+    """Outcome of downloading the words of a wordlist (see download_wordlist_words)."""
+
+    def __init__(self):
+        self.found = []        # (wordlist_entry, word_entry), in wordlist order
+        self.unmatched = []    # wordlist entries with no single matching definition
+        self.failed = []       # (wordlist_entry, exception)
+        self.not_started = []  # wordlist entries skipped because the user stopped
+        self.cancelled = False
+
+
+_SKIPPED = object()
+
+
+def download_wordlist_words(wl_entries, cookie='', stop=None, on_progress=None, workers=4):
+    """Download the definitions of wordlist entries in parallel.
+
+    A failing word doesn't stop the others: it is reported in result.failed.
+    If stop (a threading.Event) gets set, words not yet started are skipped and
+    reported in result.not_started. on_progress(done, total) is called from
+    this (background) thread after each finished word.
+    """
+    result = WordlistDownload()
+    wl_entries = list(wl_entries)
+    total = len(wl_entries)
+
+    def fetch_one(wl_entry):
+        if stop is not None and stop.is_set():
+            return _SKIPPED
+        downloader = CDDownloader(cookie)
+        downloader.user_url = wl_entry.word_url
+        downloader.get_word_defs()
+        return downloader.find_word_by_wl_entry(wl_entry)
+
+    found, done = [], 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(fetch_one, wl_entry): index for index, wl_entry in enumerate(wl_entries)}
+        for future in as_completed(futures):
+            index = futures[future]
+            wl_entry = wl_entries[index]
+            try:
+                word = future.result()
+            except Exception as e:  # one bad word must not abort the whole import
+                result.failed.append((wl_entry, e))
+            else:
+                if word is _SKIPPED:
+                    result.not_started.append(wl_entry)
+                    continue
+                if word is None:
+                    result.unmatched.append(wl_entry)
+                else:
+                    found.append((index, wl_entry, word))
+            done += 1
+            if on_progress:
+                on_progress(done, total)
+
+    result.found = [(wl_entry, word) for _index, wl_entry, word in sorted(found, key=lambda item: item[0])]
+    result.cancelled = bool(result.not_started)
+    return result
+
+
+def merge_wordlists(current, discovered):
+    """Merge the user's wordlists found on Cambridge into the configured ones.
+
+    Known lists keep their tick, new ones are added ticked, own lists that no
+    longer exist are dropped, and lists added by link (e.g. community lists) stay.
+    """
+    known = {w['id']: w for w in current}
+    merged = []
+    for found in discovered:
+        old = known.pop(found['id'], None)
+        merged.append({'id': found['id'], 'name': found['name'], 'count': found.get('count'), 'mine': True,
+                       'selected': old.get('selected', True) if old else True})
+    merged.extend(w for w in current if w['id'] in known and not w.get('mine'))
+    return merged

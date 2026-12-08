@@ -2,6 +2,7 @@ import os
 import re
 
 from anki.collection import AddNoteRequest
+from anki.errors import AbortSchemaModification
 from anki.utils import strip_html
 from aqt import mw
 from aqt.operations import CollectionOp, QueryOp
@@ -9,12 +10,16 @@ from aqt.utils import tooltip
 
 from . import styles
 from ._names import CAMBRIDGE_DECK, CAMBRIDGE_MODEL
+from .wordlist_plan import ImportedIndex
+
+# Cambridge sense ID (e.g. ID_00035581_01): tracks which definitions were imported
+ID_FIELD = 'CambridgeID'
 
 fields = ['Word', 'Examples', 'Definition', 'Audio', 'Picture', 'Pronunciation', 'Grammar', 'Meaning',
-          'SynonymAntonym']
+          'SynonymAntonym', ID_FIELD]
 
 DEFAULT_CONFIG = {'cookie': '', 'deck': CAMBRIDGE_DECK, 'pronunciation_uk': True, 'pronunciation_us': True,
-                  'wordlist_ids': []}
+                  'wordlists': []}
 
 
 # ----------------------------------------------------------------------
@@ -33,7 +38,17 @@ def get_config():
     config = dict(DEFAULT_CONFIG)
     config.update(mw.addonManager.getConfig(get_module_name()) or {})
     config['deck'] = (config.get('deck') or '').strip() or CAMBRIDGE_DECK
+    # Up to 0.2.0 only the IDs of the lists to import were stored
+    legacy_ids = config.pop('wordlist_ids', None) or []
+    if not config.get('wordlists') and legacy_ids:
+        config['wordlists'] = [{'id': str(i), 'name': str(i), 'count': None, 'mine': False, 'selected': True}
+                               for i in legacy_ids]
+    config['wordlists'] = list(config.get('wordlists') or [])
     return config
+
+
+def selected_wordlist_ids(config):
+    return [w['id'] for w in config['wordlists'] if w.get('selected')]
 
 
 def update_config(config):
@@ -96,6 +111,8 @@ def fill_note(col, word_entry, note, config):
         if media_name:
             picture_field = '<img src="' + media_name + '">'
     note['Picture'] = picture_field
+    if ID_FIELD in note:
+        note[ID_FIELD] = word_entry.senseId or ''
     return note
 
 
@@ -108,6 +125,7 @@ def add_notes(parent, word_entries, on_done=None):
     if not word_entries:
         return
     config = get_config()
+    ensure_note_type()
 
     def op(col):
         model = prepare_model(col)
@@ -125,21 +143,24 @@ def add_notes(parent, word_entries, on_done=None):
     CollectionOp(parent, op).success(success).run_in_background()
 
 
-def existing_definitions(col):
-    """(word, definition) pairs already stored in Cambridge notes."""
+def imported_index(col):
+    """Which Cambridge definitions are already in the collection (see ImportedIndex)."""
     model = col.models.by_name(CAMBRIDGE_MODEL)
     if model is None:
-        return set()
+        return ImportedIndex()
     names = col.models.field_names(model)
     if 'Word' not in names or 'Definition' not in names:
-        return set()
+        return ImportedIndex()
     word_idx, def_idx = names.index('Word'), names.index('Definition')
-    result = set()
+    id_idx = names.index(ID_FIELD) if ID_FIELD in names else None
+    sense_ids, pairs = set(), set()
     for flds in col.db.list('select flds from notes where mid = ?', model['id']):
         values = flds.split('\x1f')
+        if id_idx is not None and id_idx < len(values) and values[id_idx].strip():
+            sense_ids.add(values[id_idx].strip())
         if len(values) > max(word_idx, def_idx):
-            result.add((strip_html(values[word_idx]).strip(), strip_html(values[def_idx]).strip()))
-    return result
+            pairs.add((strip_html(values[word_idx]).strip(), strip_html(values[def_idx]).strip()))
+    return ImportedIndex(sense_ids, pairs)
 
 
 def plural(count, word):
@@ -170,17 +191,30 @@ def create_new_model(collection):
 def prepare_model(collection):
     """Return the Cambridge note type, creating it if it doesn't exist yet."""
     model = collection.models.by_name(CAMBRIDGE_MODEL)
+    return model if model is not None else create_new_model(collection)
+
+
+def ensure_note_type():
+    """Make sure the Cambridge note type exists and has all fields. Main thread only.
+
+    Adding a field to an existing note type needs a one-time full sync, so Anki
+    asks first; if the user declines, notes are added without the new fields.
+    """
+    col = mw.col
+    model = col.models.by_name(CAMBRIDGE_MODEL)
     if model is None:
-        return create_new_model(collection)
-    existing = collection.models.field_names(model)
-    missing = [f for f in fields if f not in existing]
-    if missing:
-        # Note type exists but is missing fields (e.g. user deleted one): add them back.
-        for field in missing:
-            collection.models.add_field(model, collection.models.new_field(field))
-        collection.models.update_dict(model)
-        model = collection.models.by_name(CAMBRIDGE_MODEL)
-    return model
+        create_new_model(col)
+        return
+    missing = [f for f in fields if f not in col.models.field_names(model)]
+    if not missing:
+        return
+    try:
+        col.mod_schema(check=True)
+    except AbortSchemaModification:
+        return
+    for field in missing:
+        col.models.add_field(model, col.models.new_field(field))
+    col.models.update_dict(model)
 
 
 # ----------------------------------------------------------------------
