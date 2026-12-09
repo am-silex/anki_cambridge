@@ -215,8 +215,10 @@ def build_listing(current, settings, description):
 def describe_branch(branch):
     def point(version):
         version = abs(version)
-        return '2.1.{}'.format(version) if version < 1000 else '{}.{:02d}'.format(version // 10000,
-                                                                                 version // 100 % 100)
+        if version < 1000:
+            return '2.1.{}'.format(version)
+        text = '{}.{:02d}'.format(version // 10000, version // 100 % 100)
+        return text + ('.{}'.format(version % 100) if version % 100 else '')
     later = ' and later' if branch['max_version'] < 0 else ''
     return 'Anki {} to {}{}'.format(point(branch['min_version']), point(branch['max_version']), later)
 

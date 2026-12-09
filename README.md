@@ -59,6 +59,9 @@ Each note stores the Cambridge ID of its definition in the `CambridgeID` field. 
 already in your collection (older notes without the ID are matched by word and definition). The first time the
 field is added to an existing note type, Anki asks to confirm, because the next sync has to be a full sync.
 
+### What's new in 0.2.1
+ - AnkiWeb lists the supported Anki versions up to the current release (26.09.5)
+
 ### What's new in 0.2.0
  - Choose the dictionaries Add Word uses, from all Cambridge dictionaries, bilingual ones included (issue #18)
  - Download missing pictures and audio: finds them on Cambridge for notes without them, and stores pictures old
@@ -94,7 +97,7 @@ Every push and pull request is checked (*Check* workflow): lint, build, and a dr
 The *Release* workflow then builds the add-on, creates the GitHub Release with the `.ankiaddon` attached, and
 uploads it to [AnkiWeb](https://ankiweb.net/shared/info/1875288089). The AnkiWeb listing (title, tags, supported
 Anki versions) is in `.github/ankiweb.json`, its description in `.github/ankiweb-description.md`. Supported versions
-use Anki's point versions (2.1.50 = `50`, 25.02 = `250200`); a negative maximum means "and later". A new minimum
+use Anki's point versions (2.1.50 = `50`, 26.09.5 = `260905`); a negative maximum means "and later". A new minimum
 adds a version range and closes the earlier one, so older Anki versions keep the file they had.
 
 The upload signs in with the repository secrets `ANKILOGIN` and `ANKIPASSWORD` and runs in the `ankiweb`
