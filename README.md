@@ -59,6 +59,9 @@ Each note stores the Cambridge ID of its definition in the `CambridgeID` field. 
 already in your collection (older notes without the ID are matched by word and definition). The first time the
 field is added to an existing note type, Anki asks to confirm, because the next sync has to be a full sync.
 
+### What's new in 0.2.2
+ - Clearer AnkiWeb description: card types, sign-in, where to report problems
+
 ### What's new in 0.2.1
  - AnkiWeb lists the supported Anki versions up to the current release (26.09.5)
 
