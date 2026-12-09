@@ -16,16 +16,22 @@ Everything is under **Tools > Cambridge Dictionary**:
   Adding can be undone with Edit > Undo.
 - **Import from My Wordlists**: downloads the words in your ticked Cambridge wordlists and lets you review them
   before anything is added (see below). Imports run only when you choose this command.
-- **Settings…** (also the *Config* button in Tools > Add-ons): sign in, target deck, UK/US pronunciation, wordlists.
+- **Settings…** (also the *Config* button in Tools > Add-ons): sign in, target deck, UK/US pronunciation,
+  dictionaries, wordlists. Add Word uses Cambridge's English dictionaries; tick **Choose dictionaries** to pick from
+  all Cambridge dictionaries instead (Learner's, Essential British/American, bilingual ones such as English–Russian,
+  whose translations go into the definition).
 
 #### Signing in
 
-Wordlists need a Cambridge account. In Settings click **Sign in…**: the Cambridge sign-in page opens in your
-default browser, so you can use saved passwords or Google sign-in. Once signed in, copy the `Cookie` request header
-(the dialog shows the steps: F12 > Network > reload > first request > Request Headers > Cookie) and paste it into
-the dialog. The add-on checks it before saving. The cookie is stored only in the add-on settings and is sent only to
-dictionary.cambridge.org. **Use Anki's browser instead** signs in inside Anki without copying anything, but
-password managers and Google sign-in may not work there.
+Wordlists need a Cambridge account. In Settings click **Sign in…** and sign in in the window that opens; it closes
+by itself and your sign-in is saved right away. The window remembers you, so signing in again is usually quick.
+Your browser's saved passwords aren't available there, and Google may refuse to sign in inside Anki; use your
+Cambridge email and password in that case.
+
+Anki can't take over a sign-in from your own browser: Cambridge has no "return to app" sign-in for other apps, and
+browsers keep their logins to themselves. If you need to, you can paste a `Cookie` header copied from your browser
+under Settings > Advanced. The cookie is stored only in the add-on settings and is sent only to
+dictionary.cambridge.org.
 
 After signing in, your wordlists appear in Settings, ticked. Untick the ones you don't want imported, or add other
 lists (e.g. community wordlists) by link.
@@ -47,11 +53,12 @@ already in your collection (older notes without the ID are matched by word and d
 field is added to an existing note type, Anki asks to confirm, because the next sync has to be a full sync.
 
 ### What's new in 0.2.0
+ - Choose the dictionaries Add Word uses, from all Cambridge dictionaries, bilingual ones included (issue #18)
  - Menu moved to Tools, renamed actions, icon
  - Lookups and imports run in the background with Anki's progress window; adding notes is undoable
  - New definition picker: guide words, examples, picture thumbnails, audio preview, duplicate marking, select all/none
  - Settings reorganised; choose the deck for new notes; paste wordlist links instead of IDs; sign out
- - Sign in through your default browser (saved passwords, Google sign-in)
+ - Sign-in is saved as soon as it succeeds
  - Your wordlists are found automatically after signing in (tick the ones to import, or tick all)
  - Import review table: choose which words to import and which to keep in the wordlist
  - Already imported words are tracked by their Cambridge ID (new `CambridgeID` field)

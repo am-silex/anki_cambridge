@@ -3,5 +3,12 @@
   "deck": "Cambridge",
   "pronunciation_uk": true,
   "pronunciation_us": true,
+  "choose_dictionaries": false,
+  "dictionaries": [
+    "english/cald4",
+    "english/cacd",
+    "english/cbed"
+  ],
+  "dictionary_list": [],
   "wordlists": []
 }

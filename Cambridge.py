@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote_plus, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
@@ -31,6 +31,55 @@ DICTIONARY_NAMES = {
     'dataset_cbed': 'Cambridge Business English Dictionary',
 }
 
+# Dictionaries to look words up in (the 'dictionaries' setting). The English page
+# holds three dictionaries, chosen separately as 'english/<code>'; every other
+# Cambridge dictionary has its own page, chosen by its path ('learner-english',
+# 'english-russian', ...).
+ENGLISH_PAGE = 'english'
+ENGLISH_SECTIONS = ['english/' + key[len('dataset_'):] for key in DICTIONARY_NAMES]
+DEFAULT_DICTIONARIES = list(ENGLISH_SECTIONS)
+# Shown first in the list of dictionaries, in this order; the rest alphabetically
+_FIRST_PAGES = ['learner-english', 'essential-british-english', 'essential-american-english']
+
+# Entry blocks on dictionary pages:
+#   pr entry-body__el - ordinary entry
+#   pr idiom-block - idiomatic expressions
+#   entry-body__el clrd js-share-holder - phrasal verbs
+ENTRY_CLASSES = ['pr entry-body__el', 'pr idiom-block', 'entry-body__el clrd js-share-holder']
+
+
+def page_of(dictionary):
+    """'english/cald4' -> 'english'; 'english-russian' -> 'english-russian'."""
+    return dictionary.split('/', 1)[0]
+
+
+def page_of_url(url):
+    """'https://dictionary.cambridge.org/dictionary/english-russian/bank' -> 'english-russian'."""
+    match = re.search(r'/dictionary/([a-z-]+)/', urlparse(url).path + '/')
+    return match.group(1) if match else ENGLISH_PAGE
+
+
+def parse_dictionary_list(html_doc):
+    """The dictionaries listed on Cambridge's /dictionary/ page: [{'id', 'name'}].
+
+    The English page's three dictionaries come first, as separate entries.
+    """
+    soup = BeautifulSoup(html_doc, 'html.parser')
+    names = {}
+    for link in soup.find_all('a', href=re.compile(r'^(https://dictionary\.cambridge\.org)?/dictionary/[a-z-]+/$')):
+        page = re.search(r'/dictionary/([a-z-]+)/$', link['href']).group(1)
+        name = re.sub(r'\s+', ' ', link.get_text(' ', strip=True))
+        if page not in names and name:
+            names[page] = name
+    if not names:
+        raise CambridgeError('Unexpected answer from Cambridge Dictionary while listing its dictionaries.')
+    names.pop(ENGLISH_PAGE, None)
+    result = [{'id': section, 'name': 'English: ' + DICTIONARY_NAMES['dataset_' + section.split('/', 1)[1]]}
+              for section in ENGLISH_SECTIONS]
+    first = [page for page in _FIRST_PAGES if page in names]
+    rest = sorted((page for page in names if page not in first), key=lambda page: names[page].lower())
+    return result + [{'id': page, 'name': names[page]} for page in first + rest]
+
 
 class CambridgeError(Exception):
     """A request to Cambridge Dictionary failed."""
@@ -47,6 +96,40 @@ def clean_cookie(text):
         text = text[len('cookie:'):]
     parts = [part.strip() for part in re.split(r'[;\r\n]', text)]
     return '; '.join(part for part in parts if '=' in part)
+
+
+def cookie_username(cookie):
+    """The profile name Cambridge keeps in its 'username' cookie ('' if absent)."""
+    for part in clean_cookie(cookie).split(';'):
+        name, _, value = part.strip().partition('=')
+        if name == 'username':
+            return unquote_plus(value.strip('"')).strip()
+    return ''
+
+
+# Cloudflare's load-balancer cookie: it routes requests to the server that holds
+# the user's session. Without it about half of the signed-in requests land on a
+# server that doesn't know the session and are answered as if signed out.
+BALANCER_COOKIE = '__cflb'
+SESSION_TRIES = 12
+
+
+def cookie_without(cookie, name):
+    return '; '.join(part for part in clean_cookie(cookie).split('; ')
+                     if part and part.partition('=')[0] != name)
+
+
+def cookie_with(cookie, name, value):
+    return '; '.join(part for part in [cookie_without(cookie, name), '{}={}'.format(name, value)] if part)
+
+
+def _set_cookie_value(response, name):
+    headers = getattr(response, 'headers', None)
+    for header in (headers.get_all('Set-Cookie') or []) if headers is not None else []:
+        cookie_name, _, rest = header.partition('=')
+        if cookie_name.strip() == name:
+            return rest.split(';', 1)[0].strip()
+    return ''
 
 
 class wordlist_entry():
@@ -83,6 +166,7 @@ class word_entry():
         self.word_examples = []
         self.usage = ''
         self.senseId = ''
+        self.word_translation = ''  # bilingual dictionaries only
 
 
 class CDDownloader():
@@ -97,6 +181,7 @@ class CDDownloader():
     def __init__(self, cookie=''):
         self.url = urljoin(BASE_URL, 'dictionary/english/')
         self.cookie = cookie or ''
+        self._session_checked = False
         self.user_url = ''
         self.word = ''
         self.word_data = []
@@ -107,49 +192,102 @@ class CDDownloader():
     # Word definitions
     # ------------------------------------------------------------------
 
-    def get_word_defs(self):
-        """Fill self.word_data from self.user_url (or self.word)."""
+    def fetch_dictionary_list(self):
+        """All Cambridge dictionaries a word can be looked up in: [{'id', 'name'}]."""
+        return parse_dictionary_list(self._open(urljoin(BASE_URL, 'dictionary/')).read())
+
+    def get_word_defs(self, dictionaries=None, names=None):
+        """Fill self.word_data from self.user_url, or look self.word up in dictionaries.
+
+        dictionaries: the 'dictionaries' setting (default: the three dictionaries
+        of the English page). names: {page path: display name} for the other
+        dictionaries' pages. With several dictionaries, one that fails is
+        skipped as long as another one answers.
+        """
         word = self.word.replace("'", "-")
         if not word and not self.user_url:
             return
-
         self.word_data.clear()
-        url = self.user_url or self.url + quote(word.encode('utf-8'))
-        html_doc = self._open(url).read()
-        word_soup = BeautifulSoup(html_doc, "html.parser")
 
-        for tag_dictionary in word_soup.find_all(name='div', attrs={'class': 'pr dictionary',
-                                                                    'data-id': DICTIONARY_IDS}):
-            tag_dict_id = tag_dictionary.find(name='div', attrs={'class': 'cid'})
-            dictionary_id = tag_dict_id.get('id', '') if tag_dict_id else ''
+        if self.user_url:
+            self._parse_page(self._open(self.user_url).read(), page_of_url(self.user_url), names or {})
+            self.word = self.word or self.user_url.rstrip('/').split('/')[-1]
+            self._sort_english()
+            return
 
-            # Different types of entries:
-            #   pr entry-body__el - ordinary entry
-            #   pr idiom-block - idiomatic expressions
-            #   entry-body__el clrd js-share-holder - phrasal verbs
-            for tag_entry in tag_dictionary.find_all(name='div', attrs={
-                    'class': ['pr entry-body__el', 'pr idiom-block', 'entry-body__el clrd js-share-holder']}):
-                self._parse_entry(tag_entry, dictionary_id)
+        dictionaries = list(dictionaries or DEFAULT_DICTIONARIES)
+        pages = []
+        for dictionary in dictionaries:
+            if page_of(dictionary) not in pages:
+                pages.append(page_of(dictionary))
+        errors = []
+        for page in pages:
+            url = urljoin(BASE_URL, 'dictionary/{}/{}'.format(page, quote(word.encode('utf-8'))))
+            try:
+                html_doc = self._open(url).read()
+            except CambridgeError as e:
+                errors.append(e)
+                continue
+            start = len(self.word_data)
+            self._parse_page(html_doc, page, names or {})
+            if page == ENGLISH_PAGE:
+                wanted = {'dataset_' + d.split('/', 1)[1] for d in dictionaries if '/' in d}
+                self.word_data[start:] = [e for e in self.word_data[start:]
+                                          if e.word_dictionary_id not in DICTIONARY_NAMES
+                                          or e.word_dictionary_id in wanted]
+        if errors and len(errors) == len(pages):
+            raise errors[0]
+        self._sort_english()
 
-        if not self.word and self.user_url:
-            self.word = self.user_url.rstrip('/').split('/')[-1]
-
-        # Learner's dictionary first, then American, then Business English (stable sort keeps page order)
+    def _sort_english(self):
+        # English page: Learner's dictionary first, then American, then Business
+        # English. Other dictionaries keep their place (the sort is stable).
         order = list(DICTIONARY_NAMES)
         self.word_data.sort(key=lambda x: order.index(x.word_dictionary_id)
                             if x.word_dictionary_id in order else len(order))
 
-    def _parse_entry(self, tag_entry, dictionary_id):
+    def _parse_page(self, html_doc, page, names):
+        word_soup = BeautifulSoup(html_doc, "html.parser")
+        found = False
+        # The English page: several dictionaries, each in its own block
+        for tag_dictionary in word_soup.find_all(name='div', attrs={'class': 'pr dictionary',
+                                                                    'data-id': DICTIONARY_IDS}):
+            found = True
+            tag_dict_id = tag_dictionary.find(name='div', attrs={'class': 'cid'})
+            dictionary_id = tag_dict_id.get('id', '') if tag_dict_id else ''
+            for tag_entry in tag_dictionary.find_all(name='div', attrs={'class': ENTRY_CLASSES}):
+                self._parse_entry(tag_entry, dictionary_id)
+        if found:
+            return
+        # Other dictionaries: usually one per page (bilingual pages may add a
+        # second). Most use the same entry blocks; the 'Password' bilingual
+        # dictionaries (e.g. English-German) use 'kdic' blocks.
+        def is_entry(tag):
+            if tag.name != 'div':
+                return False
+            classes = tag.get('class') or []
+            if ' '.join(classes) in ENTRY_CLASSES:
+                return True
+            # A 'kdic' block counts unless it holds ordinary entry blocks itself
+            return 'kdic' in classes and not tag.find(name='div', attrs={'class': ENTRY_CLASSES})
+
+        for tag_entry in word_soup.find_all(is_entry):
+            tag_dict_id = tag_entry.find_previous(name='div', attrs={'class': 'cid'})
+            dictionary_id = tag_dict_id.get('id', '') if tag_dict_id else ''
+            self._parse_entry(tag_entry, dictionary_id, names.get(page, ''))
+
+    def _parse_entry(self, tag_entry, dictionary_id, dictionary_name=''):
         base = word_entry()
         base.word_dictionary_id = dictionary_id
-        base.word_dictionary = DICTIONARY_NAMES.get(dictionary_id, '')
+        base.word_dictionary = DICTIONARY_NAMES.get(dictionary_id, '') or dictionary_name
 
-        cur_tag = tag_entry.find(name='div', attrs={'class': 'di-title'})
+        cur_tag = tag_entry.find(attrs={'class': 'di-title'})
         if not cur_tag:
             return
         base.word_title = self._prettify_string(cur_tag.text)
 
-        cur_tag = tag_entry.find(name='div', attrs={'class': 'posgram dpos-g hdib lmr-5'})
+        cur_tag = tag_entry.find(name='div', attrs={'class': 'posgram dpos-g hdib lmr-5'}) or \
+            tag_entry.find(attrs={'class': 'dpos'})
         if cur_tag:
             base.word_part_of_speech = self._prettify_string(cur_tag.text)
 
@@ -161,7 +299,7 @@ class CDDownloader():
                 'class': ['pos-body', 'idiom-body didiom-body', 'pv-body dpv-body']}):
             # Senses with a guide word header
             for html_pos_body in html_l2_tag.find_all(
-                    attrs={'class': ['pr dsense', 'pr dsense ', 'sense-body dsense_b']}):
+                    attrs={'class': ['pr dsense', 'pr dsense ', 'dsense', 'sense-body dsense_b']}):
                 tag_header = html_pos_body.find(attrs={'class': 'dsense_h'})
                 if not tag_header:
                     continue
@@ -210,6 +348,12 @@ class CDDownloader():
         entry.word_specific = self._prettify_string(tag_def.text if tag_def else '')
         entry.word_examples = [self._prettify_string(tag.text)
                                for tag in html_meaning.find_all(name='div', attrs={'class': 'examp dexamp'})]
+        # Bilingual dictionaries: the translation of the definition (not of the examples)
+        tag_body = html_meaning.find(attrs={'class': 'ddef_b'})
+        translations = [self._prettify_string(tag.text) for tag in (tag_body or html_meaning).find_all(
+            attrs={'class': 'dtrans'}) if not tag.find_parent(attrs={'class': 'dexamp'})]
+        # (some pages print each translation twice)
+        entry.word_translation = '; '.join(dict.fromkeys(t for t in translations if t))
         self.word_data.append(entry)
 
     def find_word_by_wl_entry(self, wl_entry):
@@ -253,15 +397,43 @@ class CDDownloader():
     # Wordlists (need the user's cookie)
     # ------------------------------------------------------------------
 
+    def ensure_session(self):
+        """Make sure signed-in requests reach the server that holds the session.
+
+        Cambridge sits behind several load-balanced servers; the session exists
+        on one of them, and Cloudflare's __cflb cookie routes there. The saved
+        sign-in may lack that cookie (or carry an expired one), so try until a
+        request is answered as signed in and keep the __cflb that came with it.
+        self.cookie is updated; callers may save it for next time.
+        """
+        if self._session_checked:
+            return
+        url = urljoin(BASE_URL, 'plus/myWordlists/getWordlists?page=0')
+        for attempt in range(SESSION_TRIES):
+            response = self._open(url, headers={'Accept': 'application/json'}, auth=True)
+            if response.read().strip():
+                balancer = _set_cookie_value(response, BALANCER_COOKIE)
+                if balancer:
+                    self.cookie = cookie_with(self.cookie, BALANCER_COOKIE, balancer)
+                self._session_checked = True
+                return
+            # Wrong server (or really signed out): let Cloudflare pick again
+            self.cookie = cookie_without(self.cookie, BALANCER_COOKIE)
+        raise CambridgeError('Cambridge Dictionary says you are not signed in.')
+
     def fetch_wordlist_entries(self, wordlist_id):
-        # https://dictionary.cambridge.org/plus/wordlist/21215803/entries/1/
+        # https://dictionary.cambridge.org/plus/wordlist/21215803/entries/1/ (pages count from 1)
+        self.ensure_session()
+        seen = set()
         for page in range(1, 100):
             url = urljoin(BASE_URL, 'plus/wordlist/{}/entries/{}/'.format(wordlist_id, page))
             response = self._open(url, headers={'Accept': 'application/json'}, auth=True)
             word_list_json = json.loads(response.read())
-            if not word_list_json:
+            new_items = [item for item in word_list_json or [] if item.get('id') not in seen]
+            if not new_items:
                 break
-            for item in word_list_json:
+            for item in new_items:
+                seen.add(item.get('id'))
                 wl_entry = wordlist_entry()
                 wl_entry.wordlist_id = item['wordlistId']
                 wl_entry.word_id = item['id']
@@ -276,12 +448,14 @@ class CDDownloader():
 
     def fetch_my_wordlists(self):
         """The signed-in user's own wordlists: [{'id', 'name', 'count'}]."""
+        self.ensure_session()
         wordlists, seen = [], set()
-        for page in range(1, 50):
+        # Pages count from 0 here (unlike wordlist entries, which count from 1)
+        for page in range(0, 50):
             url = urljoin(BASE_URL, 'plus/myWordlists/getWordlists?page={}'.format(page))
             body = self._open(url, headers={'Accept': 'application/json'}, auth=True).read().strip()
             if not body:
-                if page == 1:
+                if page == 0:
                     # What Cambridge answers when the cookie isn't (or no longer) valid
                     raise CambridgeError('Cambridge Dictionary says you are not signed in.')
                 break
@@ -300,6 +474,7 @@ class CDDownloader():
         return wordlists
 
     def delete_word_from_wordlist(self, wl_entry):
+        self.ensure_session()
         data = json.dumps({'id': wl_entry.word_id, 'wordlistId': wl_entry.wordlist_id}).encode('ascii')
         self._open(CAMBRIDGE_API_BASE + 'deleteWordlistEntry', data=data,
                    headers={'Content-Type': 'application/json'}, auth=True)

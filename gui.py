@@ -18,15 +18,16 @@ from aqt import mw
 from aqt.operations import QueryOp
 from aqt.qt import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
                     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPixmap, QPushButton,
-                    QScrollArea, QSizePolicy, Qt, QToolButton, QVBoxLayout, QWidget, pyqtSignal)
+                    QScrollArea, QSizePolicy, Qt, QTimer, QToolButton, QVBoxLayout, QWidget, pyqtSignal)
 from aqt.sound import av_player
 from aqt.utils import openLink, restoreGeom, saveGeom, showWarning, tooltip
 
-from .Cambridge import CDDownloader, merge_wordlists
+from .Cambridge import DEFAULT_DICTIONARIES, CDDownloader, cookie_username, merge_wordlists, page_of
 from ._names import BASE_URL
 from .sign_in import sign_in
 from .ui_common import ADDON_TITLE, MUTED, addon_icon, explain_wordlist_error, setup_dialog, show_error
-from .utils import add_notes, download_url_pictures, get_config, imported_index, plural, update_config
+from .utils import (add_notes, download_url_pictures, get_config, imported_index, lookup_dictionaries, plural,
+                    update_config)
 
 __all__ = ['addon_icon', 'look_up_word', 'open_settings']
 
@@ -78,20 +79,25 @@ def look_up_word(parent=None):
     if '://' in query and not query.startswith(BASE_URL):
         showWarning('Only links to {} are supported.'.format(BASE_URL), parent=parent, title=ADDON_TITLE)
         return
-    cookie = get_config()['cookie']
+    config = get_config()
 
     def op(_col):
-        downloader = CDDownloader(cookie)
+        downloader = CDDownloader(config['cookie'])
+        dictionaries, names = lookup_dictionaries(config)
+        if dictionaries:
+            # 'Open in browser' shows the first chosen dictionary
+            downloader.url = '{}dictionary/{}/'.format(BASE_URL, page_of(dictionaries[0]))
         if '://' in query:
             downloader.user_url = query
         else:
             downloader.word = query
-        downloader.get_word_defs()
+        downloader.get_word_defs(dictionaries, names)
         return downloader
 
     def success(downloader):
         if not downloader.word_data:
-            showWarning('No definitions found for “{}”.'.format(query), parent=parent, title=ADDON_TITLE)
+            where = ' in the dictionaries chosen in the add-on settings' if config['choose_dictionaries'] else ''
+            showWarning('No definitions found for “{}”{}.'.format(query, where), parent=parent, title=ADDON_TITLE)
             return
         DefinitionPicker(downloader, parent).exec()
 
@@ -242,6 +248,8 @@ class DefinitionPicker(QDialog):
         if meta:
             html += '<span style="{}">{}</span> '.format(MUTED, meta)
         html += escape(entry.word_specific)
+        if entry.word_translation:
+            html += ' <b>→ {}</b>'.format(escape(entry.word_translation))
         if duplicate:
             html += ' <span style="color: #c77d00;">· already added</span>'
         if entry.word_examples:
@@ -311,7 +319,10 @@ class SettingsDialog(QDialog):
         self.config = get_config()
         self._closed = False
         self._updating_ticks = False
-        layout = QVBoxLayout(self)
+        # Everything but OK/Cancel scrolls, so the dialog fits small screens.
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # --- Account
         account = QGroupBox('Cambridge account')
@@ -372,6 +383,50 @@ class SettingsDialog(QDialog):
         pron_row.addWidget(self.cb_us)
         pron_row.addStretch()
         form.addRow('Pronunciation:', pron_row)
+        dict_row = QHBoxLayout()
+        self.choose_dictionaries = QCheckBox('Choose dictionaries')
+        self.choose_dictionaries.setToolTip("Off: Cambridge's English dictionaries (Advanced Learner's, American, "
+                                            'Business). On: pick from all Cambridge dictionaries, '
+                                            'bilingual ones included.')
+        dict_row.addWidget(self.choose_dictionaries)
+        self.dictionaries_toggle = QToolButton()
+        self.dictionaries_toggle.setCheckable(True)
+        self.dictionaries_toggle.setAutoRaise(True)
+        self.dictionaries_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.dictionaries_toggle.setToolTip('Show or hide the list of dictionaries')
+        self.dictionaries_toggle.toggled.connect(self._show_dictionaries)
+        dict_row.addWidget(self.dictionaries_toggle)
+        self.dictionaries_status = QLabel()
+        self.dictionaries_status.setStyleSheet(MUTED)
+        dict_row.addWidget(self.dictionaries_status)
+        dict_row.addStretch()
+        form.addRow('Dictionaries:', dict_row)
+
+        self.dictionaries_panel = QWidget()
+        panel_layout = QVBoxLayout(self.dictionaries_panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        self.dictionaries_filter = QLineEdit()
+        self.dictionaries_filter.setPlaceholderText('Filter, e.g. Russian')
+        self.dictionaries_filter.setClearButtonEnabled(True)
+        self.dictionaries_filter.textChanged.connect(self._filter_dictionaries)
+        panel_layout.addWidget(self.dictionaries_filter)
+        self.dictionaries_filter.setToolTip('Each ticked dictionary is one more page to download when you add a '
+                                            'word. Bilingual dictionaries add the translation to the definition.')
+        self.dictionary_list = QListWidget()
+        self.dictionary_list.setFixedHeight(140)
+        self.dictionary_list.setToolTip(self.dictionaries_filter.toolTip())
+        self.dictionary_list.itemChanged.connect(self._dictionary_ticked)
+        panel_layout.addWidget(self.dictionary_list)
+        form.addRow(self.dictionaries_panel)
+
+        self._dictionary_list_cache = list(self.config['dictionary_list'])
+        self._chosen_dictionaries = list(self.config['dictionaries'])
+        self.choose_dictionaries.setChecked(self.config['choose_dictionaries'])
+        self.choose_dictionaries.toggled.connect(self._choose_dictionaries_toggled)
+        if self.config['choose_dictionaries'] and self._dictionary_list_cache:
+            self._fill_dictionary_list(self._dictionary_list_cache)
+        self._show_dictionaries(False)
+        self._update_dictionaries_status()
         layout.addWidget(notes)
 
         # --- Wordlists
@@ -435,18 +490,146 @@ class SettingsDialog(QDialog):
         tools_row.addWidget(pictures_button)
         tools_row.addStretch()
         layout.addLayout(tools_row)
+        layout.addStretch()
 
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setWidget(content)
+        outer = QVBoxLayout(self)
+        outer.addWidget(self._scroll, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        outer.addWidget(buttons)
 
         self._update_status()
         self._sync_tick_all()
         self._update_remove_button()
+        self._fit_to_screen()
         if self._cookie():
             # Keep the list of your wordlists up to date whenever settings are opened
             self._discover(quiet=True)
+
+    # --- dictionaries
+
+    def _choose_dictionaries_toggled(self, checked):
+        if checked:
+            # Fetch the current list from Cambridge each time this gets ticked
+            self._load_dictionary_list()
+        else:
+            self.dictionaries_toggle.setChecked(False)
+        self._update_dictionaries_status()
+
+    def _load_dictionary_list(self):
+        self.dictionaries_status.setText('Loading the list of Cambridge dictionaries…')
+
+        def success(dictionaries):
+            if self._closed:
+                return
+            self._dictionary_list_cache = dictionaries
+            self._fill_dictionary_list(dictionaries)
+            if self.choose_dictionaries.isChecked():
+                self.dictionaries_toggle.setChecked(True)
+            self._update_dictionaries_status()
+
+        def failure(error):
+            if self._closed:
+                return
+            if self._dictionary_list_cache:
+                # Keep working with the list from last time
+                self._fill_dictionary_list(self._dictionary_list_cache)
+                if self.choose_dictionaries.isChecked():
+                    self.dictionaries_toggle.setChecked(True)
+                self._update_dictionaries_status()
+                tooltip("Couldn't refresh the list of dictionaries: {}".format(error), parent=self)
+            else:
+                self.choose_dictionaries.setChecked(False)
+                self.dictionaries_status.setText("Couldn't load the list of dictionaries: {}".format(error))
+
+        QueryOp(parent=self, op=lambda _col: CDDownloader().fetch_dictionary_list(), success=success) \
+            .failure(failure).without_collection().run_in_background()
+
+    def _fill_dictionary_list(self, dictionaries):
+        self.dictionary_list.blockSignals(True)
+        self.dictionary_list.clear()
+        known = {d['id'] for d in dictionaries}
+        chosen = [d for d in self._chosen_dictionaries if d in known] or list(DEFAULT_DICTIONARIES)
+        for dictionary in dictionaries:
+            item = QListWidgetItem(dictionary['name'])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setData(Qt.ItemDataRole.UserRole, dictionary['id'])
+            item.setCheckState(Qt.CheckState.Checked if dictionary['id'] in chosen else Qt.CheckState.Unchecked)
+            self.dictionary_list.addItem(item)
+        self.dictionary_list.blockSignals(False)
+        self._chosen_dictionaries = chosen
+        self._filter_dictionaries(self.dictionaries_filter.text())
+
+    def _dictionary_items(self):
+        return [self.dictionary_list.item(i) for i in range(self.dictionary_list.count())]
+
+    def _dictionary_ticked(self, item):
+        ticked = [i for i in self._dictionary_items() if i.checkState() == Qt.CheckState.Checked]
+        if not ticked:
+            # No dictionary at all would find nothing
+            self.dictionary_list.blockSignals(True)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.dictionary_list.blockSignals(False)
+            tooltip('At least one dictionary has to stay ticked.', parent=self)
+            return
+        self._chosen_dictionaries = [i.data(Qt.ItemDataRole.UserRole) for i in ticked]
+        self._update_dictionaries_status()
+
+    def _filter_dictionaries(self, text):
+        text = text.strip().lower()
+        for item in self._dictionary_items():
+            item.setHidden(bool(text) and text not in item.text().lower())
+
+    def _show_dictionaries(self, shown):
+        shown = shown and self.choose_dictionaries.isChecked() and self.dictionary_list.count() > 0
+        if self.dictionaries_toggle.isChecked() != shown:
+            self.dictionaries_toggle.setChecked(shown)
+            return
+        self.dictionaries_toggle.setArrowType(Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
+        self.dictionaries_panel.setVisible(shown)
+        if self.isVisible():
+            self._fit_to_screen()
+            QTimer.singleShot(0, self._fit_to_screen)
+
+    def _fit_to_screen(self):
+        """As tall as the content needs, but never past the screen; the rest scrolls."""
+        content = self._scroll.widget()
+        # A shown/hidden panel only reaches the outer layout on the next layout pass;
+        # settle the group boxes now so the size below is the new one.
+        for box in content.findChildren(QGroupBox):
+            box.layout().invalidate()
+            box.layout().activate()
+            box.updateGeometry()
+        content.layout().invalidate()
+        content.layout().activate()
+        chrome = self.sizeHint().height() - self._scroll.sizeHint().height()
+        height = content.sizeHint().height() + chrome + 4
+        width = max(self.width(), self.minimumWidth(), content.sizeHint().width() + 40)
+        screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        title_bar = self.frameGeometry().height() - self.geometry().height() if self.isVisible() else 40
+        height = min(height, screen.height() - max(title_bar, 30) - 8)
+        self.resize(width, height)
+        if self.isVisible():
+            frame = self.frameGeometry()
+            if frame.bottom() > screen.bottom():
+                self.move(frame.left(), max(screen.top(), screen.bottom() - frame.height()))
+
+    def _update_dictionaries_status(self):
+        loaded = self.dictionary_list.count() > 0
+        self.dictionaries_toggle.setEnabled(self.choose_dictionaries.isChecked() and loaded)
+        if not self.choose_dictionaries.isChecked():
+            self.dictionaries_status.setText("Cambridge's English dictionaries")
+            self.dictionaries_status.setToolTip('')
+        elif loaded:
+            names = [i.text() for i in self._dictionary_items() if i.checkState() == Qt.CheckState.Checked]
+            self.dictionaries_status.setText('{} of {} ticked'.format(len(names), len(self._dictionary_items())))
+            self.dictionaries_status.setToolTip('\n'.join(names))
 
     # --- account
 
@@ -458,8 +641,11 @@ class SettingsDialog(QDialog):
         self.cookie_edit.setVisible(shown)
 
     def _update_status(self):
-        signed_in = bool(self._cookie())
-        self.status_label.setText('✔ Signed in' if signed_in else 'Not signed in')
+        cookie = self._cookie()
+        signed_in = bool(cookie)
+        name = cookie_username(cookie) if signed_in else ''
+        self.status_label.setText(('✔ Signed in as ' + name if name else '✔ Signed in') if signed_in
+                                  else 'Not signed in')
         self.sign_out_button.setEnabled(signed_in)
         self.find_button.setEnabled(signed_in)
         if not signed_in:
@@ -473,6 +659,11 @@ class SettingsDialog(QDialog):
         if not cookie:
             return
         self._set_cookie(cookie)
+        # Keep the sign-in even if Settings is then closed with Cancel
+        saved = get_config()
+        saved['cookie'] = cookie
+        update_config(saved)
+        self.config['cookie'] = cookie
         tooltip('Signed in to Cambridge Dictionary', parent=self)
         self._discover(quiet=False)
 
@@ -603,6 +794,9 @@ class SettingsDialog(QDialog):
         self.config['deck'] = self.deck_combo.currentText().strip() or self.config['deck']
         self.config['pronunciation_uk'] = self.cb_uk.isChecked()
         self.config['pronunciation_us'] = self.cb_us.isChecked()
+        self.config['choose_dictionaries'] = self.choose_dictionaries.isChecked() and bool(self._dictionary_list_cache)
+        self.config['dictionaries'] = list(self._chosen_dictionaries)
+        self.config['dictionary_list'] = list(self._dictionary_list_cache)
         self.config['wordlists'] = self._current_wordlists()
         update_config(self.config)
         super().accept()

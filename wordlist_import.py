@@ -32,7 +32,8 @@ def import_wordlists(parent=None):
                  parent=parent, title=ADDON_TITLE)
         open_settings(parent)
         return
-    cookie = config['cookie']
+    # Updated by the download with the routing to the session's server (see ensure_session)
+    session = {'cookie': config['cookie']}
     list_names = {w['id']: w['name'] for w in config['wordlists']}
     stop = threading.Event()
 
@@ -47,10 +48,11 @@ def import_wordlists(parent=None):
         mw.taskman.run_on_main(update)
 
     def fetch(_col):
-        downloader = CDDownloader(cookie)
+        downloader = CDDownloader(session['cookie'])
         for wordlist_id in wordlist_ids:
             downloader.fetch_wordlist_entries(wordlist_id)
-        return download_wordlist_words(downloader.wordlist, cookie, stop=stop, on_progress=report)
+        session['cookie'] = downloader.cookie
+        return download_wordlist_words(downloader.wordlist, session['cookie'], stop=stop, on_progress=report)
 
     def fetched(result):
         rows = build_rows(result, imported_index(mw.col), list_names)
@@ -67,7 +69,7 @@ def import_wordlists(parent=None):
 
         def remove_then_report(*_args):
             if plan.to_remove:
-                _remove_from_wordlists(parent, cookie, plan.to_remove, summary)
+                _remove_from_wordlists(parent, session['cookie'], plan.to_remove, summary)
             else:
                 _show_summary(parent, summary)
 

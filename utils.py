@@ -9,6 +9,7 @@ from aqt.operations import CollectionOp, QueryOp
 from aqt.utils import tooltip
 
 from . import styles
+from .Cambridge import DEFAULT_DICTIONARIES
 from ._names import CAMBRIDGE_DECK, CAMBRIDGE_MODEL
 from .wordlist_plan import ImportedIndex
 
@@ -19,6 +20,7 @@ fields = ['Word', 'Examples', 'Definition', 'Audio', 'Picture', 'Pronunciation',
           'SynonymAntonym', ID_FIELD]
 
 DEFAULT_CONFIG = {'cookie': '', 'deck': CAMBRIDGE_DECK, 'pronunciation_uk': True, 'pronunciation_us': True,
+                  'choose_dictionaries': False, 'dictionaries': list(DEFAULT_DICTIONARIES), 'dictionary_list': [],
                   'wordlists': []}
 
 
@@ -44,7 +46,28 @@ def get_config():
         config['wordlists'] = [{'id': str(i), 'name': str(i), 'count': None, 'mine': False, 'selected': True}
                                for i in legacy_ids]
     config['wordlists'] = list(config.get('wordlists') or [])
+    config['choose_dictionaries'] = bool(config.get('choose_dictionaries'))
+    chosen = []
+    for dictionary in config.get('dictionaries') or []:
+        if not isinstance(dictionary, str) or not dictionary.strip():
+            continue
+        dictionary = dictionary.strip()
+        if '/' not in dictionary and 'english/' + dictionary in DEFAULT_DICTIONARIES:
+            dictionary = 'english/' + dictionary  # 'cald4' -> 'english/cald4'
+        if dictionary not in chosen:
+            chosen.append(dictionary)
+    # An empty choice would find nothing, so it means the default
+    config['dictionaries'] = chosen or list(DEFAULT_DICTIONARIES)
+    config['dictionary_list'] = [d for d in config.get('dictionary_list') or []
+                                 if isinstance(d, dict) and d.get('id') and d.get('name')]
     return config
+
+
+def lookup_dictionaries(config):
+    """(dictionaries, names) to pass to CDDownloader.get_word_defs for a lookup."""
+    if not config['choose_dictionaries']:
+        return None, {}
+    return config['dictionaries'], {d['id']: d['name'] for d in config['dictionary_list']}
 
 
 def selected_wordlist_ids(config):
@@ -87,6 +110,8 @@ def fill_note(col, word_entry, note, config):
     note['Word'] = word_entry.word_title
     note['Examples'] = "<br> ".join(word_entry.word_examples)
     note['Definition'] = word_entry.word_specific
+    if getattr(word_entry, 'word_translation', ''):
+        note['Definition'] += '<br><i>{}</i>'.format(word_entry.word_translation)
     pronunciation = []
     if pronunciation_uk and word_entry.word_pro_uk:
         pronunciation.append(word_entry.word_pro_uk)
