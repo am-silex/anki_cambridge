@@ -41,10 +41,10 @@ jobs:
     outputs:
       file: ${{ steps.build.outputs.file }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Build the add-on
@@ -55,7 +55,7 @@ jobs:
           unzip -l "$path"
       - name: Check the AnkiWeb request (nothing is sent)
         run: python .github/scripts/ankiweb.py "dist/${{ steps.build.outputs.file }}" --dry-run
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ankiaddon
           path: dist/*.ankiaddon
@@ -67,7 +67,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ankiaddon
           path: dist
@@ -91,14 +91,14 @@ jobs:
       name: ankiweb
       url: https://ankiweb.net/shared/info/1875288089
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
           sparse-checkout: .github
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: ankiaddon
           path: dist

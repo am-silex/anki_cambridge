@@ -15,8 +15,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Lint
@@ -28,7 +28,7 @@ jobs:
           path=$(python .github/scripts/build_addon.py)
           unzip -l "$path"
           python .github/scripts/ankiweb.py "$path" --dry-run
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ankiaddon-${{ github.sha }}
           path: dist/*.ankiaddon
