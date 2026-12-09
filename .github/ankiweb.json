@@ -1,0 +1,8 @@
+{
+  "addon_id": 1875288089,
+  "title": "Cambridge Dictionary",
+  "tags": "cambridge, addon, word lists",
+  "support_url": "https://github.com/am-silex/anki_cambridge",
+  "min_version": 50,
+  "max_version": -250200
+}

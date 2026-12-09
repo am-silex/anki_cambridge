@@ -1,0 +1,109 @@
+# Release: push a tag like v0.2.0 (it must match __version__ in __init__.py).
+#   1. build    - checks and builds cambridge-dictionary-<version>.ankiaddon
+#   2. github   - creates the GitHub Release for the tag with the file attached
+#   3. ankiweb  - uploads the same file to AnkiWeb (listing: .github/ankiweb.json
+#                 and .github/ankiweb-description.md)
+# It can also be run by hand from the Actions tab for an existing tag, e.g. to
+# retry the AnkiWeb upload or to release to GitHub only.
+#
+# Secrets: ANKILOGIN and ANKIPASSWORD (AnkiWeb account). The AnkiWeb job runs in
+# the "ankiweb" environment; add required reviewers there (Settings >
+# Environments) to approve each upload.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release, e.g. v0.2.0
+        required: true
+      ankiweb:
+        description: Upload to AnkiWeb too
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      file: ${{ steps.build.outputs.file }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the add-on
+        id: build
+        run: |
+          path=$(python .github/scripts/build_addon.py --tag "$TAG")
+          echo "file=$(basename "$path")" >> "$GITHUB_OUTPUT"
+          unzip -l "$path"
+      - name: Check the AnkiWeb request (nothing is sent)
+        run: python .github/scripts/ankiweb.py "dist/${{ steps.build.outputs.file }}" --dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ankiaddon
+          path: dist/*.ankiaddon
+          if-no-files-found: error
+
+  github:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ankiaddon
+          path: dist
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FILE: dist/${{ needs.build.outputs.file }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" --verify-tag --title "Cambridge Dictionary ${TAG#v}" --generate-notes
+          fi
+
+  ankiweb:
+    needs: [build, github]
+    if: github.event_name == 'push' || inputs.ankiweb
+    runs-on: ubuntu-latest
+    environment:
+      name: ankiweb
+      url: https://ankiweb.net/shared/info/1875288089
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          sparse-checkout: .github
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ankiaddon
+          path: dist
+      - name: Upload to AnkiWeb
+        env:
+          ANKIWEB_USERNAME: ${{ secrets.ANKILOGIN }}
+          ANKIWEB_PASSWORD: ${{ secrets.ANKIPASSWORD }}
+        run: python .github/scripts/ankiweb.py "dist/${{ needs.build.outputs.file }}"

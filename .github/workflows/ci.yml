@@ -1,0 +1,35 @@
+# Checks every push and pull request: the add-on compiles and builds, and the
+# AnkiWeb upload request can be built. Nothing is published and no secrets are used.
+
+name: Check
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Lint
+        run: |
+          pip install --quiet pyflakes
+          python -m pyflakes $(git ls-files '*.py' | grep -v '^__init__.py$')
+      - name: Build the add-on
+        run: |
+          path=$(python .github/scripts/build_addon.py)
+          unzip -l "$path"
+          python .github/scripts/ankiweb.py "$path" --dry-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ankiaddon-${{ github.sha }}
+          path: dist/*.ankiaddon
+          retention-days: 14

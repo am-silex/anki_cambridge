@@ -1,4 +1,5 @@
-![Publish on ankiweb.net](https://github.com/am-silex/anki_cambridge/actions/workflows/main.yml/badge.svg)
+[![Check](https://github.com/am-silex/anki_cambridge/actions/workflows/ci.yml/badge.svg)](https://github.com/am-silex/anki_cambridge/actions/workflows/ci.yml)
+[![Release](https://github.com/am-silex/anki_cambridge/actions/workflows/release.yml/badge.svg)](https://github.com/am-silex/anki_cambridge/actions/workflows/release.yml)
 
 Anki Add-on for integration with Cambridge Dictionary website - https://dictionary.cambridge.org/
 
@@ -81,6 +82,26 @@ field is added to an existing note type, Anki asks to confirm, because the next 
 ### Development
 
 Official Anki Add-on writing [reference](https://addon-docs.ankiweb.net/intro.html)
+
+Every push and pull request is checked (*Check* workflow): lint, build, and a dry run of the AnkiWeb upload.
+`python .github/scripts/build_addon.py` builds `dist/cambridge-dictionary-<version>.ankiaddon` locally.
+
+#### Releasing
+
+1. Set `__version__` in `__init__.py` and add the changes to *What's new* above.
+2. Commit, then tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+
+The *Release* workflow then builds the add-on, creates the GitHub Release with the `.ankiaddon` attached, and
+uploads it to [AnkiWeb](https://ankiweb.net/shared/info/1875288089). The AnkiWeb listing (title, tags, supported
+Anki versions) is in `.github/ankiweb.json`, its description in `.github/ankiweb-description.md`. Supported versions
+use Anki's point versions (2.1.50 = `50`, 25.02 = `250200`); a negative maximum means "and later". A new minimum
+adds a version range and closes the earlier one, so older Anki versions keep the file they had.
+
+The upload signs in with the repository secrets `ANKILOGIN` and `ANKIPASSWORD` and runs in the `ankiweb`
+environment (add required reviewers there to approve each upload). From the Actions tab, *Release* can also be run
+for an existing tag, e.g. to retry the AnkiWeb upload. AnkiWeb has no official upload API: the workflow uses the
+requests of AnkiWeb's own upload page, so a change to AnkiWeb can break it; the GitHub Release is created first, so
+its file can always be uploaded by hand at https://ankiweb.net/shared/upload.
 
 To run from a checkout on Windows, link it into Anki's add-ons folder (disable the AnkiWeb version first) and restart Anki:
 

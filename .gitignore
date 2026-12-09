@@ -6,3 +6,4 @@ user_files/
 .venv/
 .idea/
 .vscode/
+dist/
