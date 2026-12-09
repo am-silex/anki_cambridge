@@ -20,6 +20,12 @@ Everything is under **Tools > Cambridge Dictionary**:
   dictionaries, wordlists. Add Word uses Cambridge's English dictionaries; tick **Choose dictionaries** to pick from
   all Cambridge dictionaries instead (Learner's, Essential British/American, bilingual ones such as English–Russian,
   whose translations go into the definition).
+  Settings has three tabs: *General*, *Wordlists* and *Pictures & audio*.
+  **Download missing pictures and audio** (on the *Pictures & audio* tab) looks up the words of your notes without a
+  picture or audio on Cambridge and adds the picture of their own meaning and the UK/US audio ticked in Settings,
+  where there are any. It also stores pictures that notes from old versions of the add-on only linked to. It shows its progress, can be stopped with Esc (what was found is kept),
+  ends with a summary and can be undone with Edit > Undo. Words it has checked are remembered and skipped next
+  time, so a stopped run carries on where it left off; tick *Check words again* to include them.
 
 #### Signing in
 
@@ -54,6 +60,8 @@ field is added to an existing note type, Anki asks to confirm, because the next 
 
 ### What's new in 0.2.0
  - Choose the dictionaries Add Word uses, from all Cambridge dictionaries, bilingual ones included (issue #18)
+ - Download missing pictures and audio: finds them on Cambridge for notes without them, and stores pictures old
+   notes only linked to (existing pictures and audio are never replaced)
  - Menu moved to Tools, renamed actions, icon
  - Lookups and imports run in the background with Anki's progress window; adding notes is undoable
  - New definition picker: guide words, examples, picture thumbnails, audio preview, duplicate marking, select all/none

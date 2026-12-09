@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, unquote_plus, urljoin, urlparse
+from urllib.parse import quote, quote_plus, unquote_plus, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
@@ -57,6 +57,44 @@ def page_of_url(url):
     """'https://dictionary.cambridge.org/dictionary/english-russian/bank' -> 'english-russian'."""
     match = re.search(r'/dictionary/([a-z-]+)/', urlparse(url).path + '/')
     return match.group(1) if match else ENGLISH_PAGE
+
+
+def _entry_audio(entry, region):
+    """Address of an entry's UK or US recording ('' if none), as Add Word picks it."""
+    for tag in entry.find_all('span', attrs={'class': 'dpron-i'}):
+        if region not in tag.get('class', []):
+            continue
+        source = tag.find('source', attrs={'type': 'audio/mpeg'})
+        return urljoin(BASE_URL, source['src']) if source and source.get('src') else ''
+    return ''
+
+
+def word_slug(word):
+    """The address part of a Cambridge page: "pull (sb/sth) out" -> "pull-sb-sth-out"."""
+    return re.sub(r'[^\w]+', '-', word.strip().lower()).strip('-')
+
+
+def parse_senses(html_doc):
+    """The definitions on a dictionary page with their picture and their entry's audio.
+
+    [{'sense_id', 'definition', 'picture', 'uk', 'us'}]; a missing picture or
+    recording is ''. See CDDownloader.fetch_senses.
+    """
+    soup = BeautifulSoup(html_doc, 'html.parser')
+    senses = []
+    audio = {}  # entry -> (uk, us), each entry read once
+    for block in soup.find_all('div', class_='ddef_block'):
+        entry = block.find_parent(lambda tag: ' '.join(tag.get('class', [])) in ENTRY_CLASSES)
+        if entry is not None and id(entry) not in audio:
+            audio[id(entry)] = (_entry_audio(entry, 'uk'), _entry_audio(entry, 'us'))
+        uk, us = audio.get(id(entry), ('', '')) if entry is not None else ('', '')
+        image = block.find(name='amp-img', class_='dimg_i')
+        definition = block.find('div', class_='ddef_d')
+        senses.append({'sense_id': block.get('data-wl-senseid', ''),
+                       'definition': re.sub(r'\s+', ' ', definition.get_text()).strip() if definition else '',
+                       'picture': urljoin(BASE_URL, image['src']) if image and image.get('src') else '',
+                       'uk': uk, 'us': us})
+    return senses
 
 
 def parse_dictionary_list(html_doc):
@@ -365,6 +403,32 @@ class CDDownloader():
     # ------------------------------------------------------------------
     # Media
     # ------------------------------------------------------------------
+
+    def fetch_senses(self, word):
+        """Definitions on the English page of word, with picture and audio addresses (see parse_senses).
+
+        Returns (senses, exact): exact is False when the page came from
+        Cambridge's search, i.e. it may be about a related word. Phrases like
+        "walk on eggs/eggshells" or "pull (sb/sth) out" become an address
+        without / and brackets; if that page doesn't exist or has no
+        definitions, Cambridge's search is asked instead. Only reads pages;
+        nothing else (audio, pictures) is downloaded. Raises CambridgeError if
+        no page can be loaded.
+        """
+        slug = word_slug(word)
+        if not slug:
+            return [], True
+        url = urljoin(BASE_URL, 'dictionary/{}/{}'.format(ENGLISH_PAGE, quote(slug.encode('utf-8'))))
+        try:
+            senses = parse_senses(self._open(url).read())
+            if senses or slug == re.sub(r'\s+', '-', word.strip().lower()):
+                return senses, True
+        except CambridgeError:
+            if re.fullmatch(r"[\w\s'-]+", word.strip()):
+                raise  # a plain word: searching wouldn't find another page
+        search = urljoin(BASE_URL, 'search/direct/?datasetsearch={}&q={}'.format(
+            ENGLISH_PAGE, quote_plus(word.strip().encode('utf-8'))))
+        return parse_senses(self._open(search).read()), False
 
     def _get_media(self, src):
         """Download a media file once per src; return temp file path or ''."""

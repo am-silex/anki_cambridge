@@ -18,7 +18,7 @@ from aqt import mw
 from aqt.operations import QueryOp
 from aqt.qt import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
                     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPixmap, QPushButton,
-                    QScrollArea, QSizePolicy, Qt, QTimer, QToolButton, QVBoxLayout, QWidget, pyqtSignal)
+                    QScrollArea, QSizePolicy, QTabWidget, Qt, QTimer, QToolButton, QVBoxLayout, QWidget, pyqtSignal)
 from aqt.sound import av_player
 from aqt.utils import openLink, restoreGeom, saveGeom, showWarning, tooltip
 
@@ -26,8 +26,8 @@ from .Cambridge import DEFAULT_DICTIONARIES, CDDownloader, cookie_username, merg
 from ._names import BASE_URL
 from .sign_in import sign_in
 from .ui_common import ADDON_TITLE, MUTED, addon_icon, explain_wordlist_error, setup_dialog, show_error
-from .utils import (add_notes, download_url_pictures, get_config, imported_index, lookup_dictionaries, plural,
-                    update_config)
+from .utils import (add_notes, checked_media_words, download_missing_media, get_config, imported_index,
+                    lookup_dictionaries, plural, update_config)
 
 __all__ = ['addon_icon', 'look_up_word', 'open_settings']
 
@@ -319,10 +319,9 @@ class SettingsDialog(QDialog):
         self.config = get_config()
         self._closed = False
         self._updating_ticks = False
-        # Everything but OK/Cancel scrolls, so the dialog fits small screens.
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(0, 0, 0, 0)
+        # Tabs; each one scrolls on its own, so the dialog fits small screens.
+        self._pages = []
+        layout = self._new_page()
 
         # --- Account
         account = QGroupBox('Cambridge account')
@@ -428,8 +427,10 @@ class SettingsDialog(QDialog):
         self._show_dictionaries(False)
         self._update_dictionaries_status()
         layout.addWidget(notes)
+        layout.addStretch()
 
         # --- Wordlists
+        layout = self._new_page()
         wordlists = QGroupBox('Wordlists')
         wl_layout = QVBoxLayout(wordlists)
         top_row = QHBoxLayout()
@@ -478,27 +479,49 @@ class SettingsDialog(QDialog):
         wl_hint.setWordWrap(True)
         wl_layout.addWidget(wl_hint)
         self.wordlist_list.currentItemChanged.connect(lambda *_: self._update_remove_button())
-        layout.addWidget(wordlists)
+        layout.addWidget(wordlists, 1)
 
-        # --- Maintenance
-        tools_row = QHBoxLayout()
-        pictures_button = QPushButton('Download pictures for older notes')
+        # --- Pictures and audio
+        layout = self._new_page()
+        media = QGroupBox('Missing pictures and audio')
+        media_layout = QVBoxLayout(media)
+        media_text = QLabel('Looks up the words of your notes that have no picture or no audio on Cambridge '
+                            'Dictionary, and adds the picture of their meaning and the pronunciation ticked under '
+                            'General (UK/US), where Cambridge has them. Pictures and audio your notes already '
+                            'have are never replaced. Notes from old versions of the add-on whose picture is a '
+                            'web link get the picture stored in Anki.')
+        media_text.setWordWrap(True)
+        media_layout.addWidget(media_text)
+        self.media_recheck = QCheckBox('Check words again that were already checked')
+        self.media_recheck.setToolTip('Words are remembered once Cambridge was checked for them, and skipped '
+                                      'next time. Tick this after changing the pronunciation setting, or to look '
+                                      'for pictures Cambridge has added since.')
+        media_layout.addWidget(self.media_recheck)
+        media_row = QHBoxLayout()
+        pictures_button = QPushButton('Download missing pictures and audio')
         pictures_button.setAutoDefault(False)
-        pictures_button.setToolTip('Replaces picture links in notes made by old versions of the add-on '
-                                   'with the pictures themselves.')
-        pictures_button.clicked.connect(lambda: download_url_pictures(self, CDDownloader(self.cookie_edit.text())))
-        tools_row.addWidget(pictures_button)
-        tools_row.addStretch()
-        layout.addLayout(tools_row)
+        pictures_button.clicked.connect(self._download_media)
+        media_row.addWidget(pictures_button)
+        media_row.addStretch()
+        media_layout.addLayout(media_row)
+        self.media_status = QLabel()
+        self.media_status.setStyleSheet(MUTED)
+        self.media_status.setWordWrap(True)
+        media_layout.addWidget(self.media_status)
+        media_hint = QLabel('Runs in the background with progress; Esc stops and keeps what was found. '
+                            'Edit > Undo takes the changes back.')
+        media_hint.setStyleSheet(MUTED)
+        media_hint.setWordWrap(True)
+        media_layout.addWidget(media_hint)
+        layout.addWidget(media)
         layout.addStretch()
+        self._update_media_status()
 
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(True)
-        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._scroll.setWidget(content)
+        self.tabs = QTabWidget()
+        for page, name in zip(self._pages, ('General', 'Wordlists', 'Pictures && audio')):  # && shows one &
+            self.tabs.addTab(page, name)
         outer = QVBoxLayout(self)
-        outer.addWidget(self._scroll, 1)
+        outer.addWidget(self.tabs, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -597,20 +620,44 @@ class SettingsDialog(QDialog):
             self._fit_to_screen()
             QTimer.singleShot(0, self._fit_to_screen)
 
+    def _new_page(self):
+        """A scrolling tab page; returns the layout to fill."""
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        self._pages.append(scroll)
+        return layout
+
+    def _download_media(self):
+        download_missing_media(self, recheck=self.media_recheck.isChecked(), on_done=self._update_media_status)
+
+    def _update_media_status(self):
+        count = len(checked_media_words())
+        self.media_status.setText('{} already checked; skipped unless ticked above.'.format(plural(count, 'word'))
+                                  if count else '')
+
     def _fit_to_screen(self):
-        """As tall as the content needs, but never past the screen; the rest scrolls."""
-        content = self._scroll.widget()
-        # A shown/hidden panel only reaches the outer layout on the next layout pass;
-        # settle the group boxes now so the size below is the new one.
-        for box in content.findChildren(QGroupBox):
-            box.layout().invalidate()
-            box.layout().activate()
-            box.updateGeometry()
-        content.layout().invalidate()
-        content.layout().activate()
-        chrome = self.sizeHint().height() - self._scroll.sizeHint().height()
-        height = content.sizeHint().height() + chrome + 4
-        width = max(self.width(), self.minimumWidth(), content.sizeHint().width() + 40)
+        """As tall as the tallest tab needs, but never past the screen; the rest scrolls."""
+        heights, widths = [], []
+        for scroll in self._pages:
+            content = scroll.widget()
+            # A shown/hidden panel only reaches the outer layout on the next layout pass;
+            # settle the group boxes now so the size below is the new one.
+            for box in content.findChildren(QGroupBox):
+                box.layout().invalidate()
+                box.layout().activate()
+                box.updateGeometry()
+            content.layout().invalidate()
+            content.layout().activate()
+            heights.append(content.sizeHint().height())
+            widths.append(content.sizeHint().width())
+        chrome = self.sizeHint().height() - max(scroll.sizeHint().height() for scroll in self._pages)
+        height = max(heights) + chrome + 4
+        width = max(self.width(), self.minimumWidth(), max(widths) + 40)
         screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
         title_bar = self.frameGeometry().height() - self.geometry().height() if self.isVisible() else 40
         height = min(height, screen.height() - max(title_bar, 30) - 8)
