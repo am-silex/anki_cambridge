@@ -122,7 +122,9 @@ def decode_login(data):
 
 
 # AddonInfo {1 addon_id, 2 title, 3 tags, 4 support_url, 5 description, 6 branches}
-# Branch {1 min_version (uint32), 2 max_version (int32; negative = "and later")}
+# Branch {1 min_version (uint32), 2 max_version (int32)}. As in Anki's manifest.json, a positive
+# maximum is the newest version tested, and on the newest branch later versions get the file too
+# (AnkiWeb shows "+"); a negative maximum is a hard limit: no Anki above it gets the file.
 def decode_addon_info(data):
     info = {'addon_id': None, 'title': '', 'tags': '', 'support_url': '', 'description': '', 'branches': []}
     names = {2: 'title', 3: 'tags', 4: 'support_url', 5: 'description'}
@@ -180,8 +182,8 @@ def place_branch(branches, min_version, max_version):
     """Return (branches, index) with a branch for [min_version, max_version].
 
     Like AnkiWeb's upload page: a branch starting at min_version is reused;
-    otherwise earlier branches are closed just below min_version (so older Anki
-    versions keep the file they have) and a new branch is added.
+    otherwise earlier branches reaching min_version are closed just below it (so
+    older Anki versions keep the file they have) and a new branch is added.
     """
     branches = [dict(b) for b in branches]
     for index, branch in enumerate(branches):
@@ -192,7 +194,7 @@ def place_branch(branches, min_version, max_version):
     for branch in branches:
         if branch['min_version'] >= min_version:
             continue  # would overlap the new branch; its Anki versions get the new file
-        if branch['max_version'] < 0 or branch['max_version'] >= min_version:
+        if abs(branch['max_version']) >= min_version:
             branch['max_version'] = min_version - 1
         kept.append(branch)
     kept.append({'min_version': min_version, 'max_version': max_version})
@@ -212,14 +214,17 @@ def build_listing(current, settings, description):
     return info, index
 
 
-def describe_branch(branch):
+def describe_branch(branch, newest=False):
     def point(version):
         version = abs(version)
         if version < 1000:
             return '2.1.{}'.format(version)
         text = '{}.{:02d}'.format(version // 10000, version // 100 % 100)
         return text + ('.{}'.format(version % 100) if version % 100 else '')
-    later = ' and later' if branch['max_version'] < 0 else ''
+    if branch['max_version'] < 0:
+        later = ' only'
+    else:
+        later = ' and later' if newest else ''
     return 'Anki {} to {}{}'.format(point(branch['min_version']), point(branch['max_version']), later)
 
 
@@ -261,6 +266,10 @@ class AnkiWeb:
         return decode_upload(self.call('/svc/shared/upload-addon', encode_upload(info, zip_data, branch_index)))
 
 
+def describe_branches(branches):
+    return '; '.join(describe_branch(b, i == len(branches) - 1) for i, b in enumerate(branches))
+
+
 def load_settings():
     with open(SETTINGS, encoding='utf-8') as f:
         settings = json.load(f)
@@ -299,12 +308,12 @@ def main(argv=None):
         print('Signed in to AnkiWeb.')
         current = web.addon_info(settings['addon_id'])
         print('Current listing: "{}", {}.'.format(
-            current['title'], '; '.join(describe_branch(b) for b in current['branches']) or 'no versions'))
+            current['title'], describe_branches(current['branches']) or 'no versions'))
 
     info, index = build_listing(current, settings, description)
     print('Uploading {} ({} KB) for {}.'.format(os.path.basename(args.file), len(zip_data) // 1024,
-                                               describe_branch(info['branches'][index])))
-    print('Versions after upload: {}.'.format('; '.join(describe_branch(b) for b in info['branches'])))
+                                               describe_branch(info['branches'][index], index == len(info['branches']) - 1)))
+    print('Versions after upload: {}.'.format(describe_branches(info['branches'])))
     if args.dry_run:
         request = encode_upload(info, zip_data, index)
         print('Dry run: request of {} bytes built; nothing sent.'.format(len(request)))
