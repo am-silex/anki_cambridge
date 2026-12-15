@@ -1,5 +1,6 @@
-# Checks every push and pull request: the add-on compiles and builds, and the
-# AnkiWeb upload request can be built. Nothing is published and no secrets are used.
+# Checks every push and pull request: lint, the offline tests (tests/, no Anki or
+# network needed), the add-on builds, and the AnkiWeb upload request can be built.
+# Nothing is published and no secrets are used.
 
 name: Check
 
@@ -23,6 +24,10 @@ jobs:
         run: |
           pip install --quiet pyflakes
           python -m pyflakes $(git ls-files '*.py' | grep -v '^__init__.py$')
+      - name: Tests
+        run: |
+          pip install --quiet pytest beautifulsoup4
+          python -m pytest tests -v
       - name: Build the add-on
         run: |
           path=$(python .github/scripts/build_addon.py)

@@ -1,5 +1,5 @@
 # Release: push a tag like v0.2.0 (it must match __version__ in __init__.py).
-#   1. build    - checks and builds cambridge-dictionary-<version>.ankiaddon
+#   1. build    - runs the tests, checks and builds cambridge-dictionary-<version>.ankiaddon
 #   2. github   - creates the GitHub Release for the tag with the file attached
 #   3. ankiweb  - uploads the same file to AnkiWeb (listing: .github/ankiweb.json
 #                 and .github/ankiweb-description.md)
@@ -47,6 +47,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Tests
+        run: |
+          pip install --quiet pytest beautifulsoup4
+          python -m pytest tests
       - name: Build the add-on
         id: build
         run: |

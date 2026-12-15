@@ -92,7 +92,16 @@ field is added to an existing note type, Anki asks to confirm, because the next 
 
 Official Anki Add-on writing [reference](https://addon-docs.ankiweb.net/intro.html)
 
-Every push and pull request is checked (*Check* workflow): lint, build, and a dry run of the AnkiWeb upload.
+Every push and pull request is checked (*Check* workflow): lint, tests, build, and a dry run of the AnkiWeb
+upload. A release runs the tests too, before anything is published.
+
+#### Tests
+
+`python -m pytest tests` (needs `pytest` and `beautifulsoup4`). The tests need neither Anki nor the network:
+`tests/stubs` has small stand-ins for the parts of `anki` and `aqt` the add-on uses, and every Cambridge or
+AnkiWeb answer is faked in the test. They cover the page parser, wordlists (discovery, server routing, downloads,
+import plan), *Download missing pictures and audio* and the AnkiWeb upload script; the dialogs need a real Anki.
+Remembered words go to a temporary folder, never to the add-on's `user_files`.
 `python .github/scripts/build_addon.py` builds `dist/cambridge-dictionary-<version>.ankiaddon` locally.
 
 #### Releasing

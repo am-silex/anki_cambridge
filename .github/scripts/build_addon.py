@@ -3,7 +3,7 @@
 Usage: python build_addon.py [--tag v0.2.0] [--out dist]
 
 The tag, if given, must match __version__ in __init__.py. Repository-only
-files (.github, .gitignore, README.md, ...) are left out; manifest.json gets
+files (.github, tests, .gitignore, README.md, ...) are left out; manifest.json gets
 the version so Anki shows it in the add-on list. Prints the file's path.
 """
 
@@ -16,7 +16,7 @@ import sys
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
-LEAVE_OUT = re.compile(r'^(\.github/|\.git|README\.md$|meta\.json$|user_files/)')
+LEAVE_OUT = re.compile(r'^(\.github/|\.git|README\.md$|meta\.json$|user_files/|tests/)')
 
 
 def addon_version():
